@@ -1,10 +1,12 @@
 package com.miss.ga.engine
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.provider.Telephony
 import android.util.Log
@@ -12,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
 import androidx.core.app.RemoteInput
+import androidx.core.net.toUri
 import com.miss.ga.MainActivity
 import com.miss.ga.R
 import com.miss.ga.data.model.FilterAction
@@ -27,6 +30,8 @@ class NotificationHelper private constructor(
 ) {
 
     private val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    private val summaryStateLock = Any()
+    private val trackedGroupItems = LinkedHashMap<Int, TrackedSummaryItem>()
 
     init {
         createNotificationChannels()
@@ -84,6 +89,7 @@ class NotificationHelper private constructor(
 
         val openIntent = Intent(context, MainActivity::class.java).apply {
             setAction(Intent.ACTION_VIEW)
+            data = buildActionUri("open", threadId, sender)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_THREAD_ID, threadId)
             putExtra(EXTRA_ADDRESS, sender)
@@ -164,8 +170,11 @@ class NotificationHelper private constructor(
             .setStyle(finalStyle)
             .setContentTitle(displayName)
             .setContentText(body)
+            .setWhen(timestamp)
             .setContentIntent(contentPendingIntent)
             .setAutoCancel(true)
+            .setGroup(GROUP_KEY_SMS)
+            .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
             .setPriority(if (action == FilterAction.NORMAL) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
 
@@ -176,7 +185,19 @@ class NotificationHelper private constructor(
         buildActions(threadId, sender, messageId, body, subId).forEach { builder.addAction(it) }
 
         try {
-            NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+            val notification = builder.build()
+            synchronized(summaryStateLock) {
+                NotificationManagerCompat.from(context).notify(notificationId, notification)
+                syncSmsGroupSummaryLocked(
+                    postedItem = GroupSummaryItem(
+                        notificationId = notificationId,
+                        title = displayName,
+                        text = body,
+                        timestamp = timestamp,
+                        isAlert = channelId == CHANNEL_ALERT_ID
+                    )
+                )
+            }
         } catch (e: SecurityException) {
             Log.w(TAG, "POST_NOTIFICATIONS permission denied", e)
         }
@@ -307,6 +328,7 @@ class NotificationHelper private constructor(
         fun actionIntent(action: String): Intent =
             Intent(context, NotificationActionReceiver::class.java).apply {
                 this.action = action
+                this.data = buildActionUri(action, threadId, sender)
                 putExtra(NotificationActions.EXTRA_THREAD_ID, threadId)
                 putExtra(NotificationActions.EXTRA_ADDRESS, sender)
                 putExtra(NotificationActions.EXTRA_MESSAGE_ID, messageId)
@@ -332,7 +354,9 @@ class NotificationHelper private constructor(
                 android.R.drawable.ic_menu_save,
                 context.getString(R.string.notification_action_copy_otp, otpCode),
                 copyPendingIntent
-            ).build()
+            )
+                .setShowsUserInterface(false)
+                .build()
             actions.add(copyAction)
         }
 
@@ -353,6 +377,8 @@ class NotificationHelper private constructor(
         )
             .addRemoteInput(remoteInput)
             .setAllowGeneratedReplies(false)
+            .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
+            .setShowsUserInterface(false)
             .build()
 
         val markReadPendingIntent = PendingIntent.getBroadcast(
@@ -365,7 +391,10 @@ class NotificationHelper private constructor(
             android.R.drawable.ic_menu_agenda,
             context.getString(R.string.notification_action_mark_read),
             markReadPendingIntent
-        ).build()
+        )
+            .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_MARK_AS_READ)
+            .setShowsUserInterface(false)
+            .build()
 
         actions.add(replyAction)
         actions.add(markReadAction)
@@ -380,7 +409,10 @@ class NotificationHelper private constructor(
                 android.R.drawable.ic_menu_delete,
                 context.getString(R.string.notification_action_delete),
                 deletePendingIntent
-            ).build()
+            )
+                .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_DELETE)
+                .setShowsUserInterface(false)
+                .build()
             actions.add(deleteAction)
         }
 
@@ -397,18 +429,134 @@ class NotificationHelper private constructor(
     private fun cancelRequestCode(scheduledId: Long): Int = (scheduledId xor (scheduledId ushr 32)).toInt() xor 0x43414E43
 
     fun cancelNotification(threadId: Long) {
-        notificationManager.cancel(notificationIdFor(threadId))
+        val notificationId = notificationIdFor(threadId)
+        synchronized(summaryStateLock) {
+            notificationManager.cancel(notificationId)
+            syncSmsGroupSummaryLocked(excludedNotificationId = notificationId)
+        }
     }
+
+    private fun syncSmsGroupSummaryLocked(
+        postedItem: GroupSummaryItem? = null,
+        excludedNotificationId: Int? = null
+    ) {
+        val activeItems = try {
+            notificationManager.activeNotifications
+                ?.asSequence()
+                ?.filter { sbn ->
+                    sbn.id != GROUP_SUMMARY_NOTIFICATION_ID &&
+                        sbn.id != excludedNotificationId &&
+                        sbn.notification.group == GROUP_KEY_SMS &&
+                        (sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY) == 0
+                }
+                ?.map { sbn ->
+                    val extras = sbn.notification.extras
+                    val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+                    val text = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+                    val isAlert = sbn.notification.channelId != CHANNEL_SILENT_ID
+                    GroupSummaryItem(
+                        notificationId = sbn.id,
+                        title = title,
+                        text = text,
+                        timestamp = sbn.notification.`when`,
+                        isAlert = isAlert
+                    )
+                }
+                ?.toList()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to inspect active notifications for group summary", e)
+            null
+        }
+
+        val now = System.currentTimeMillis()
+        val mergedItems = mergeGroupSummaryItems(
+            trackedItems = trackedGroupItems,
+            systemActiveItems = activeItems,
+            postedItem = postedItem,
+            excludedNotificationId = excludedNotificationId,
+            nowMillis = now
+        )
+
+        val summary = computeGroupSummary(mergedItems)
+        if (summary == null) {
+            notificationManager.cancel(GROUP_SUMMARY_NOTIFICATION_ID)
+            return
+        }
+
+        val openAppIntent = Intent(context, MainActivity::class.java).apply {
+            action = Intent.ACTION_MAIN
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val summaryPendingIntent = PendingIntent.getActivity(
+            context,
+            GROUP_SUMMARY_NOTIFICATION_ID,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val summaryText = "${summary.count} messages"
+        val inboxStyle = NotificationCompat.InboxStyle()
+            .setBigContentTitle(context.getString(R.string.app_name))
+            .setSummaryText(summaryText)
+        for (line in summary.lines) {
+            inboxStyle.addLine(line)
+        }
+
+        val summaryChannelId = if (summary.hasAlertChild) CHANNEL_ALERT_ID else CHANNEL_SILENT_ID
+
+        val summaryBuilder = NotificationCompat.Builder(context, summaryChannelId)
+            .setSmallIcon(android.R.drawable.sym_action_chat)
+            .setContentTitle(context.getString(R.string.app_name))
+            .setContentText(summaryText)
+            .setStyle(inboxStyle)
+            .setGroup(GROUP_KEY_SMS)
+            .setGroupSummary(true)
+            .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setContentIntent(summaryPendingIntent)
+
+        try {
+            NotificationManagerCompat.from(context).notify(GROUP_SUMMARY_NOTIFICATION_ID, summaryBuilder.build())
+        } catch (e: SecurityException) {
+            Log.w(TAG, "POST_NOTIFICATIONS permission denied for summary", e)
+        }
+    }
+
+    data class GroupSummaryItem(
+        val notificationId: Int,
+        val title: String,
+        val text: String,
+        val timestamp: Long,
+        val isAlert: Boolean = true
+    )
+
+    internal data class TrackedSummaryItem(
+        val item: GroupSummaryItem,
+        val postedAtMillis: Long,
+        var seenInSystem: Boolean
+    )
+
+    data class GroupSummaryModel(
+        val count: Int,
+        val lines: List<String>,
+        val hasAlertChild: Boolean = true
+    )
 
     companion object {
         const val CHANNEL_ALERT_ID = "misga_sms_alert_channel"
         const val CHANNEL_SILENT_ID = "misga_sms_silent_channel"
+        const val GROUP_KEY_SMS = "com.miss.ga.SMS_GROUP"
+        const val GROUP_SUMMARY_NOTIFICATION_ID = 0x4D534700
         const val EXTRA_THREAD_ID = "EXTRA_THREAD_ID"
         const val EXTRA_ADDRESS = "EXTRA_ADDRESS"
         const val EXTRA_CONTACT_NAME = "EXTRA_CONTACT_NAME"
         const val EXTRA_MESSAGE_ID = "EXTRA_MESSAGE_ID"
         const val EXTRA_SUB_ID = "EXTRA_SUB_ID"
         const val MAX_NOTIFICATION_MESSAGES = 25
+        private const val MAX_SUMMARY_LINES = 5
+        internal const val PENDING_SYNC_GRACE_MS = 2_000L
 
         private const val TAG = "NotificationHelper"
 
@@ -416,11 +564,102 @@ class NotificationHelper private constructor(
         private var INSTANCE: NotificationHelper? = null
 
         fun getInstance(context: Context): NotificationHelper {
+            val appContext = context.applicationContext ?: context
             return INSTANCE ?: synchronized(this) {
-                INSTANCE ?: NotificationHelper(context.applicationContext).also { INSTANCE = it }
+                INSTANCE ?: NotificationHelper(appContext).also { INSTANCE = it }
             }
         }
 
-        private fun notificationIdFor(threadId: Long): Int = (threadId xor (threadId ushr 32)).toInt()
+        internal fun notificationIdFor(threadId: Long): Int {
+            val raw = (threadId xor (threadId ushr 32)).toInt()
+            return if (raw == GROUP_SUMMARY_NOTIFICATION_ID) raw xor 1 else raw
+        }
+
+        internal fun actionUriString(action: String, threadId: Long, sender: String = ""): String {
+            val encodedAction = java.net.URLEncoder.encode(action, "UTF-8")
+            val base = "misga://notification_action/$encodedAction/$threadId"
+            return if (threadId <= 0L && sender.isNotBlank()) {
+                val encodedSender = java.net.URLEncoder.encode(sender, "UTF-8")
+                "$base?sender=$encodedSender"
+            } else {
+                base
+            }
+        }
+
+        internal fun buildActionUri(action: String, threadId: Long, sender: String = ""): Uri =
+            actionUriString(action, threadId, sender).toUri()
+
+        internal fun mergeGroupSummaryItems(
+            trackedItems: MutableMap<Int, TrackedSummaryItem>,
+            systemActiveItems: List<GroupSummaryItem>?,
+            postedItem: GroupSummaryItem? = null,
+            excludedNotificationId: Int? = null,
+            nowMillis: Long = System.currentTimeMillis()
+        ): List<GroupSummaryItem> {
+            if (excludedNotificationId != null) {
+                trackedItems.remove(excludedNotificationId)
+            }
+
+            if (systemActiveItems != null) {
+                val activeById = systemActiveItems.associateBy { it.notificationId }
+                val iterator = trackedItems.entries.iterator()
+                while (iterator.hasNext()) {
+                    val entry = iterator.next()
+                    val id = entry.key
+                    val tracked = entry.value
+                    if (id == excludedNotificationId) {
+                        iterator.remove()
+                    } else if (id in activeById) {
+                        entry.setValue(
+                            TrackedSummaryItem(
+                                item = activeById.getValue(id),
+                                postedAtMillis = tracked.postedAtMillis,
+                                seenInSystem = true
+                            )
+                        )
+                    } else if (tracked.seenInSystem || nowMillis - tracked.postedAtMillis >= PENDING_SYNC_GRACE_MS) {
+                        // Either dismissed by user after being visible, or grace period expired.
+                        iterator.remove()
+                    }
+                }
+                for (sysItem in systemActiveItems) {
+                    if (sysItem.notificationId != excludedNotificationId && sysItem.notificationId !in trackedItems) {
+                        trackedItems[sysItem.notificationId] = TrackedSummaryItem(
+                            item = sysItem,
+                            postedAtMillis = nowMillis,
+                            seenInSystem = true
+                        )
+                    }
+                }
+            }
+
+            if (postedItem != null && postedItem.notificationId != excludedNotificationId) {
+                val alreadySeen = trackedItems[postedItem.notificationId]?.seenInSystem == true
+                trackedItems[postedItem.notificationId] = TrackedSummaryItem(
+                    item = postedItem,
+                    postedAtMillis = nowMillis,
+                    seenInSystem = alreadySeen
+                )
+            }
+
+            return trackedItems.values.map { it.item }
+        }
+
+        internal fun computeGroupSummary(items: List<GroupSummaryItem>): GroupSummaryModel? {
+            if (items.size < 2) return null
+            val sorted = items.sortedByDescending { it.timestamp }
+            val lines = sorted.take(MAX_SUMMARY_LINES).map { item ->
+                when {
+                    item.title.isNotBlank() && item.text.isNotBlank() -> "${item.title}: ${item.text}"
+                    item.title.isNotBlank() -> item.title
+                    else -> item.text
+                }
+            }
+            return GroupSummaryModel(
+                count = sorted.size,
+                lines = lines,
+                hasAlertChild = sorted.any { it.isAlert }
+            )
+        }
     }
 }

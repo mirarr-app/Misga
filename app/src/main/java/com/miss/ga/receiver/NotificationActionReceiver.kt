@@ -1,21 +1,23 @@
 package com.miss.ga.receiver
 
-import android.app.RemoteInput
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.Bundle
+import android.os.PowerManager
+import android.telephony.SubscriptionManager
 import android.util.Log
+import android.widget.Toast
+import androidx.core.app.RemoteInput
+import com.miss.ga.R
 import com.miss.ga.data.repository.SmsRepository
-import com.miss.ga.data.util.PhoneNumberKeys
+import com.miss.ga.engine.NotificationHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.telephony.SubscriptionManager
-import android.widget.Toast
-import com.miss.ga.R
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -25,68 +27,141 @@ import kotlinx.coroutines.withContext
 class NotificationActionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
+        val action = intent.action ?: return
+        if (action !in SUPPORTED_ACTIONS) return
+        val hasThreadIdExtra = intent.hasExtra(NotificationActions.EXTRA_THREAD_ID)
         val threadId = intent.getLongExtra(NotificationActions.EXTRA_THREAD_ID, -1L)
-        if (threadId <= 0 && intent.action != NotificationActions.ACTION_REPLY) return
+        if (threadId <= 0 && action != NotificationActions.ACTION_REPLY) return
 
+        val appContext = context.applicationContext ?: context
         val pendingResult = goAsync()
+        val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val wakeLock = try {
+            powerManager?.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "misga:NotifActionWakeLock"
+            )?.apply {
+                setReferenceCounted(false)
+                acquire(WAKE_LOCK_TIMEOUT_MS)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not acquire WakeLock", e)
+            null
+        }
+
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope.launch {
             try {
-                when (intent.action) {
+                val repository = SmsRepository(appContext)
+                when (action) {
                     NotificationActions.ACTION_COPY_OTP -> {
                         val otpCode = intent.getStringExtra(NotificationActions.EXTRA_OTP_CODE).orEmpty()
                         if (otpCode.isNotBlank()) {
                             withContext(Dispatchers.Main) {
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 clipboard.setPrimaryClip(ClipData.newPlainText("OTP Code", otpCode))
                                 Toast.makeText(
-                                    context,
-                                    context.getString(R.string.otp_copied_to_clipboard, otpCode),
+                                    appContext,
+                                    appContext.getString(R.string.otp_copied_to_clipboard, otpCode),
                                     Toast.LENGTH_SHORT
                                 ).show()
                             }
                         }
                     }
                     NotificationActions.ACTION_REPLY -> {
-                        val address = intent.getStringExtra(NotificationActions.EXTRA_ADDRESS).orEmpty()
                         val replyBody = extractReplyText(intent)
-                        if (address.isBlank() || replyBody == null) {
-                            Log.w(TAG, "Direct reply ignored: missing ${PhoneNumberKeys.redact(address)} or body")
+                        if (replyBody == null) {
+                            Log.w(TAG, "Direct reply ignored: missing or blank reply body")
+                            return@launch
+                        }
+                        var address = intent.getStringExtra(NotificationActions.EXTRA_ADDRESS).orEmpty().trim()
+                        if (address.isBlank() && threadId > 0) {
+                            address = repository.getAddressForThread(threadId).trim()
+                        }
+                        if (address.isBlank()) {
+                            Log.w(TAG, "Direct reply failed: missing address for thread $threadId")
+                            if (hasThreadIdExtra) {
+                                NotificationActions.cancel(appContext, threadId)
+                            }
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(
+                                    appContext,
+                                    appContext.getString(R.string.send_failed_check_signal),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
                             return@launch
                         }
                         val subIdFromIntent = intent.getIntExtra(
                             NotificationActions.EXTRA_SUB_ID,
                             SubscriptionManager.INVALID_SUBSCRIPTION_ID
                         ).takeIf { it != SubscriptionManager.INVALID_SUBSCRIPTION_ID && it >= 0 }
-                        SmsRepository(context).sendSms(
+                        val resolvedThreadId = if (threadId > 0) {
+                            threadId
+                        } else {
+                            repository.getOrCreateThreadId(address)
+                        }
+                        val result = repository.sendSms(
                             address = address,
                             body = replyBody,
-                            threadId = threadId,
-                            fallbackSubId = subIdFromIntent
+                            threadId = resolvedThreadId,
+                            fallbackSubId = subIdFromIntent,
+                            waitForAck = false
                         )
+                        if (result.sent) {
+                            if (resolvedThreadId > 0) {
+                                repository.markThreadRead(resolvedThreadId, address)
+                            }
+                            if (hasThreadIdExtra) {
+                                NotificationActions.cancel(appContext, threadId)
+                            }
+                            if (resolvedThreadId > 0 && resolvedThreadId != threadId) {
+                                NotificationActions.cancel(appContext, resolvedThreadId)
+                            }
+                        } else {
+                            if (hasThreadIdExtra) {
+                                NotificationActions.cancel(appContext, threadId)
+                            }
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(
+                                    appContext,
+                                    appContext.getString(R.string.send_failed_check_signal),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                        return@launch
                     }
                     NotificationActions.ACTION_MARK_READ -> Unit
                     NotificationActions.ACTION_DELETE -> {
                         val messageId = intent.getLongExtra(NotificationActions.EXTRA_MESSAGE_ID, -1L)
                         if (messageId > 0) {
-                            SmsRepository(context).deleteMessage(messageId)
+                            repository.deleteMessage(messageId)
                         } else if (threadId > 0) {
-                            SmsRepository(context).deleteThread(threadId)
+                            repository.deleteThread(threadId)
                         }
                         if (threadId > 0) {
-                            NotificationActions.cancel(context, threadId)
+                            NotificationActions.cancel(appContext, threadId)
                         }
                         return@launch
                     }
                     else -> return@launch
                 }
                 if (threadId > 0) {
-                    SmsRepository(context).markThreadRead(threadId)
-                    NotificationActions.cancel(context, threadId)
+                    val actionAddress = intent.getStringExtra(NotificationActions.EXTRA_ADDRESS).orEmpty().trim()
+                    repository.markThreadRead(threadId, actionAddress)
+                    NotificationActions.cancel(appContext, threadId)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Notification action failed", e)
             } finally {
+                try {
+                    if (wakeLock?.isHeld == true) {
+                        wakeLock.release()
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error releasing WakeLock", e)
+                }
                 pendingResult.finish()
                 scope.cancel()
             }
@@ -94,15 +169,65 @@ class NotificationActionReceiver : BroadcastReceiver() {
     }
 
     private fun extractReplyText(intent: Intent): String? {
-        val bundle = RemoteInput.getResultsFromIntent(intent) ?: return null
-        return bundle.getCharSequence(NotificationActions.KEY_REPLY_TEXT)
-            ?.toString()
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
+        val bundle = RemoteInput.getResultsFromIntent(intent)
+            ?: android.app.RemoteInput.getResultsFromIntent(intent)
+        val directFallback = intent.getCharSequenceExtra(NotificationActions.KEY_REPLY_TEXT)
+            ?: intent.getCharSequenceExtra(Intent.EXTRA_TEXT)
+        return extractReplyTextFromBundle(bundle, directFallback)
     }
 
     companion object {
         private const val TAG = "NotifActionReceiver"
+        private const val WAKE_LOCK_TIMEOUT_MS = 15_000L
+        private val SUPPORTED_ACTIONS = setOf(
+            NotificationActions.ACTION_COPY_OTP,
+            NotificationActions.ACTION_REPLY,
+            NotificationActions.ACTION_MARK_READ,
+            NotificationActions.ACTION_DELETE
+        )
+
+        internal fun extractReplyTextFromBundle(
+            bundle: Bundle?,
+            fallbackText: CharSequence? = null
+        ): String? {
+            if (bundle == null) {
+                return extractReplyTextFromEntries(emptyMap(), fallbackText)
+            }
+            val entries = linkedMapOf<String, CharSequence?>()
+            for (key in bundle.keySet()) {
+                entries[key] = bundle.getCharSequence(key)
+            }
+            return extractReplyTextFromEntries(entries, fallbackText)
+        }
+
+        internal fun extractReplyTextFromEntries(
+            entries: Map<String, CharSequence?>,
+            fallbackText: CharSequence? = null
+        ): String? {
+            val priorityKeys = listOf(
+                NotificationActions.KEY_REPLY_TEXT,
+                Intent.EXTRA_TEXT,
+                "android.intent.extra.TEXT"
+            )
+            for (key in priorityKeys) {
+                entries[key]
+                    ?.toString()
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { return it }
+            }
+            for ((_, value) in entries) {
+                value
+                    ?.toString()
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { return it }
+            }
+            return fallbackText
+                ?.toString()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        }
     }
 }
 
@@ -120,8 +245,6 @@ object NotificationActions {
     const val EXTRA_SUB_ID = "EXTRA_SUB_ID"
 
     fun cancel(context: Context, threadId: Long) {
-        val notificationId = (threadId xor (threadId ushr 32)).toInt()
-        context.getSystemService(android.app.NotificationManager::class.java)
-            ?.cancel(notificationId)
+        NotificationHelper.getInstance(context.applicationContext ?: context).cancelNotification(threadId)
     }
 }

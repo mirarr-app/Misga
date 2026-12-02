@@ -629,7 +629,8 @@ class SmsRepository(
         body: String,
         subscriptionId: Int? = null,
         threadId: Long = 0L,
-        fallbackSubId: Int? = null
+        fallbackSubId: Int? = null,
+        waitForAck: Boolean = true
     ): SendSmsResult = withContext(Dispatchers.IO) {
         if (address.isBlank() || body.isBlank()) {
             return@withContext SendSmsResult(sent = false, storedInProvider = false)
@@ -672,6 +673,10 @@ class SmsRepository(
             Log.e(TAG, "Could not divide message for ${PhoneNumberKeys.redact(address)}", e)
             return@withContext SendSmsResult(sent = false, storedInProvider = false)
         }
+        if (parts.isNullOrEmpty()) {
+            Log.e(TAG, "Message divided into zero parts for ${PhoneNumberKeys.redact(address)}")
+            return@withContext SendSmsResult(sent = false, storedInProvider = false)
+        }
 
         // Insert the Sent row first so the receiver can track STATUS per message.
         var messageId = -1L
@@ -693,9 +698,9 @@ class SmsRepository(
             false
         }
 
-        val token = sendTokenCounter.incrementAndGet()
-        val sentAck = SmsSendTracker.register(token, parts.size)
         val partCount = parts.size
+        val token = if (waitForAck) sendTokenCounter.incrementAndGet() else -1L
+        val sentAck = if (waitForAck) SmsSendTracker.register(token, partCount) else null
 
         fun newIntent(action: String): Intent =
             Intent(context, com.miss.ga.receiver.SmsSentReceiver::class.java).apply {
@@ -736,10 +741,16 @@ class SmsRepository(
                 smsManager.sendTextMessage(address, null, body, sentIntents[0], deliveryIntents[0])
             }
         } catch (e: Exception) {
-            SmsSendTracker.cancel(token)
+            if (token != -1L) {
+                SmsSendTracker.cancel(token)
+            }
             markOutgoingFailedIfPending(messageId)
             Log.e(TAG, "Failed to dispatch SMS to ${PhoneNumberKeys.redact(address)}", e)
             return@withContext SendSmsResult(sent = false, storedInProvider = storedInProvider)
+        }
+
+        if (!waitForAck || sentAck == null) {
+            return@withContext SendSmsResult(sent = true, storedInProvider = storedInProvider)
         }
 
         // Wait for radio-level acknowledgement; carriers normally ack within seconds.
@@ -1064,6 +1075,18 @@ class SmsRepository(
         smsOk
     }
 
+    suspend fun getAddressForThread(threadId: Long): String = withContext(Dispatchers.IO) {
+        if (threadId <= 0L) return@withContext ""
+        val fromSms = lookupSmsAddressForThread(threadId)
+        if (fromSms.isNotBlank()) return@withContext fromSms
+        try {
+            dbHelper.getCachedThreadAddresses(listOf(threadId))[threadId].orEmpty().trim()
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not look up cached address for thread $threadId", e)
+            ""
+        }
+    }
+
     private fun lookupSmsAddressForThread(threadId: Long): String {
         return try {
             val cursor = context.contentResolver.query(
@@ -1075,11 +1098,15 @@ class SmsRepository(
             )
             cursor?.use {
                 val addrIdx = it.getColumnIndex(Telephony.Sms.ADDRESS)
-                if (addrIdx >= 0 && it.moveToFirst()) {
-                    it.getString(addrIdx) ?: ""
-                } else {
-                    ""
+                if (addrIdx >= 0) {
+                    while (it.moveToNext()) {
+                        val candidate = it.getString(addrIdx)?.trim()
+                        if (!candidate.isNullOrEmpty()) {
+                            return candidate
+                        }
+                    }
                 }
+                ""
             } ?: ""
         } catch (e: Exception) {
             Log.w(TAG, "Could not look up address for thread $threadId", e)
