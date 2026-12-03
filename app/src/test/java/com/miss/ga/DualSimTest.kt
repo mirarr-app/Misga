@@ -55,6 +55,24 @@ class DualSimTest {
     }
 
     @Test
+    fun instanceResolveOutgoingSubIdDelegatesToCompanionWithoutRecursion() {
+        val unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe").apply {
+            isAccessible = true
+        }
+        val unsafe = unsafeField.get(null)
+        val allocateInstance = unsafe.javaClass.getMethod("allocateInstance", Class::class.java)
+        val simRepository = allocateInstance.invoke(unsafe, SimRepository::class.java) as SimRepository
+
+        val resolved = simRepository.resolveOutgoingSubId(
+            preferredSetting = PreferredSimMode.AUTO,
+            latestMessageSubId = sim2.subscriptionId,
+            activeSims = listOf(sim1, sim2),
+            defaultSubId = sim1.subscriptionId
+        )
+        assertEquals(sim2.subscriptionId, resolved)
+    }
+
+    @Test
     fun preferredSimResolutionHonorsExplicitSimWhenActive() {
         val activeSims = listOf(sim1, sim2)
         val defaultSubId = sim1.subscriptionId

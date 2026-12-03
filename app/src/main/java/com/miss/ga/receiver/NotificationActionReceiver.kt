@@ -14,6 +14,7 @@ import androidx.core.app.RemoteInput
 import com.miss.ga.R
 import com.miss.ga.data.repository.SmsRepository
 import com.miss.ga.engine.NotificationHelper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -80,16 +81,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                         }
                         if (address.isBlank()) {
                             Log.w(TAG, "Direct reply failed: missing address for thread $threadId")
-                            if (hasThreadIdExtra) {
-                                NotificationActions.cancel(appContext, threadId)
-                            }
-                            withContext(Dispatchers.Main) {
-                                Toast.makeText(
-                                    appContext,
-                                    appContext.getString(R.string.send_failed_check_signal),
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
+                            handleReplyFailure(appContext, hasThreadIdExtra, threadId)
                             return@launch
                         }
                         val subIdFromIntent = intent.getIntExtra(
@@ -119,16 +111,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                                 NotificationActions.cancel(appContext, resolvedThreadId)
                             }
                         } else {
-                            if (hasThreadIdExtra) {
-                                NotificationActions.cancel(appContext, threadId)
-                            }
-                            withContext(Dispatchers.Main) {
-                                Toast.makeText(
-                                    appContext,
-                                    appContext.getString(R.string.send_failed_check_signal),
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
+                            handleReplyFailure(appContext, hasThreadIdExtra, threadId)
                         }
                         return@launch
                     }
@@ -152,8 +135,13 @@ class NotificationActionReceiver : BroadcastReceiver() {
                     repository.markThreadRead(threadId, actionAddress)
                     NotificationActions.cancel(appContext, threadId)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Notification action failed", e)
+                if (action == NotificationActions.ACTION_REPLY) {
+                    handleReplyFailure(appContext, hasThreadIdExtra, threadId)
+                }
             } finally {
                 try {
                     if (wakeLock?.isHeld == true) {
@@ -165,6 +153,23 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 pendingResult.finish()
                 scope.cancel()
             }
+        }
+    }
+
+    private suspend fun handleReplyFailure(
+        appContext: Context,
+        hasThreadIdExtra: Boolean,
+        threadId: Long
+    ) {
+        if (hasThreadIdExtra) {
+            NotificationActions.cancel(appContext, threadId)
+        }
+        withContext(Dispatchers.Main) {
+            Toast.makeText(
+                appContext,
+                appContext.getString(R.string.send_failed_check_signal),
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 

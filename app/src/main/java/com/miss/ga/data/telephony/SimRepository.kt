@@ -182,7 +182,7 @@ class SimRepository(private val context: Context) {
         latestMessageSubId: Int?,
         activeSims: List<SimInfo> = getActiveSims(),
         defaultSubId: Int = getDefaultSmsSubscriptionId()
-    ): Int = resolveOutgoingSubId(preferredSetting, latestMessageSubId, activeSims, defaultSubId)
+    ): Int = Companion.resolveOutgoingSubId(preferredSetting, latestMessageSubId, activeSims, defaultSubId)
 
     private val refreshTrigger = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
