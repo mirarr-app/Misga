@@ -349,7 +349,7 @@ object PredefinedRules {
             FilterRule(
                 id = -26,
                 name = "Spam URL Links",
-                pattern = "(?i)(https?://)?([a-z0-9-]+\\.)*(?:(l\\.snpy\\.ir|i\\.jabama\\.me|i\\.weurl\\.co|zbl\\.io|payment\\.samantel\\.ir/package)(?:[/?#]\\S*)?|my\\.irancell\\.ir/dlp\\S*[?&]id=gift\\S*)",
+                pattern = "(?i)(https?://)?([a-z0-9-]+\\.)*(?:(l\\.snpy\\.ir|i\\.jabama\\.me|i\\.weurl\\.co|zbl\\.io|danaplus\\.net|payment\\.samantel\\.ir/(package|Services))(?:[/?#]\\S*)?|my\\.irancell\\.ir/dlp\\S*[?&]id=(gift|prop)\\S*)",
                 isRegex = true,
                 action = FilterAction.SPAM,
                 listType = RuleListType.BLOCKLIST,

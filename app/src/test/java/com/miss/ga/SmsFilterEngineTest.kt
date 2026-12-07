@@ -329,15 +329,22 @@ class SmsFilterEngineTest {
             "https://zbl.io?deal=weekend",
             "https://www.zbl.io/something",
             "my.irancell.ir/dlp?id=gift",
+            "my.irancell.ir/dlp?id=prop",
+            "https://my.irancell.ir/dlp?id=prop",
             "https://my.irancell.ir/dlp?id=gift",
             "https://my.irancell.ir/dlp?id=gift&track=1",
             "https://my.irancell.ir/dlp?utm_source=sms&id=gift",
             "https://my.irancell.ir/dlp/?id=gift&token=xyz",
             "payment.samantel.ir/package",
+            "payment.samantel.ir/Services",
+            "https://payment.samantel.ir/Services",
             "https://payment.samantel.ir/package",
             "https://payment.samantel.ir/package/bundle",
             "https://payment.samantel.ir/package?id=123",
-            "payment.samantel.ir/package/bundle?offer=1"
+            "payment.samantel.ir/package/bundle?offer=1",
+            "danaplus.net",
+            "https://danaplus.net/abc",
+            "www.danaplus.net"
         ).forEach { sample ->
             assertTrue(
                 "Spam URL variant should match: $sample",
@@ -345,12 +352,17 @@ class SmsFilterEngineTest {
             )
         }
 
-        // Non-matching legitimate URLs under irancell and samantel
+        // Non-matching legitimate URLs under irancell, samantel, and other danaplus TLDs
         listOf(
             "my.irancell.ir",
+            "my.irancell.ir/profile",
             "https://my.irancell.ir/profile",
+            "my.irancell.ir/dlp?id=other",
             "payment.samantel.ir",
-            "https://payment.samantel.ir/bill"
+            "https://payment.samantel.ir/bill",
+            "payment.samantel.ir/bill",
+            "danaplus.com",
+            "danaplus.vip"
         ).forEach { sample ->
             assertFalse(
                 "Legitimate URL should not match spam rule: $sample",
