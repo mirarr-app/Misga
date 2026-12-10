@@ -42,6 +42,19 @@ class OtpExtractorTest {
         assertEquals("839201", OtpExtractor.extractOtp("رمز فعال‌سازی: 839201"))
         assertEquals("582019", OtpExtractor.extractOtp("رمز فعال سازی: 582019"))
         assertEquals("928371", OtpExtractor.extractOtp("928371 رمز فعالسازی شما است"))
+        assertEquals(
+            "6449824",
+            OtpExtractor.extractOtp(
+                "هشدار\n" +
+                    "مشتری گرامی  شما درحال برداشت مبلغ 1,300,000,000 ریال از حساب خود جهت پرداخت لحظه ای  به شبای IR520170000000311644657000 به نام وحید  انصاری  ر امندی  می باشید. \n" +
+                    "توجه نمایید كه عدد محرمانه: 6449824 یكباررمز شما جهت تایید پرداخت لحظه ای  می باشد."
+            )
+        )
+        assertEquals("6449824", OtpExtractor.extractOtp("عدد محرمانه: ۶۴۴۹۸۲۴"))
+        assertEquals("6449824", OtpExtractor.extractOtp("توجه: 6449824 یكباررمز شما جهت تایید پرداخت می باشد."))
+        assertEquals("6449824", OtpExtractor.extractOtp("6449824 یک بار رمز شما"))
+        assertEquals("6449824", OtpExtractor.extractOtp("یکباررمز شما: 6449824"))
+        assertEquals("123456", OtpExtractor.extractOtp("كد تاييد شما: 123456"))
     }
 
     @Test

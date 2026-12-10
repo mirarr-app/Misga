@@ -657,4 +657,20 @@ l.snpy.ir/iouvc"""
             assertTrue("Expected '$sample' to be allowlisted", result.isAllowlisted)
         }
     }
+
+    @Test
+    fun testInstantPaymentSecretNumberAndYekbarRamzAllowlisted() {
+        val rules = PredefinedRules.getDefaultRules()
+        val sms = "هشدار\n" +
+            "مشتری گرامی  شما درحال برداشت مبلغ 1,300,000,000 ریال از حساب خود جهت پرداخت لحظه ای  به شبای IR520170000000311644657000 به نام وحید  انصاری  ر امندی  می باشید. \n" +
+            "توجه نمایید كه عدد محرمانه: 6449824 یكباررمز شما جهت تایید پرداخت لحظه ای  می باشد."
+        val result = SmsFilterEngine.evaluateMessage(
+            sender = "300017",
+            body = sms,
+            rules = rules,
+            senderPreference = null
+        )
+        assertEquals(FilterAction.NORMAL, result.action)
+        assertTrue(result.isAllowlisted)
+    }
 }

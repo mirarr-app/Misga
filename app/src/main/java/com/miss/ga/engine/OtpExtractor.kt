@@ -24,6 +24,27 @@ object OtpExtractor {
         return sb.toString()
     }
 
+    /**
+     * Normalizes digits and Arabic/Persian letter variants (e.g. Arabic ك/ي -> Persian ک/ی,
+     * removing tatweel and diacritics) for OTP matching.
+     */
+    private fun normalizeForExtraction(input: String): String {
+        val sb = StringBuilder(input.length)
+        for (ch in input) {
+            when (ch) {
+                in '0'..'9' -> sb.append(ch)
+                in '۰'..'۹' -> sb.append((ch - '۰' + '0'.code).toChar())
+                in '٠'..'٩' -> sb.append((ch - '٠' + '0'.code).toChar())
+                '\u064A', '\u0649' -> sb.append('\u06CC') // Arabic Yeh / Alef Maksura -> Persian Yeh
+                '\u0643' -> sb.append('\u06A9')           // Arabic Kaf -> Persian Kaf
+                '\u0640' -> Unit                          // Tatweel / kashida
+                in '\u064B'..'\u065F', '\u0670', in '\u06D6'..'\u06ED' -> Unit // Arabic diacritics
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
     private val GOOGLE_CODE_PATTERN = Pattern.compile(
         "\\b[Gg]-(\\d{4,8})\\b"
     )
@@ -36,8 +57,10 @@ object OtpExtractor {
 
     private const val PREFIX_KEYWORD = (
         "(?:" +
-        "کد\\s*(?:ت[اأآ]یید(?:یه)?|ورود|فعال[\\s\\u200c]*سازی|احراز[\\s\\u200c]*هویت|صحت[\\s\\u200c]*سنجی|ثبت[\\s\\u200c]*نام|امنیتی|یک[\\s\\u200c]*بار[\\s\\u200c]*مصرف|یکبارمصرف|شما)" +
-        "|رمز\\s*(?:یک[\\s\\u200c]*بار[\\s\\u200c]*مصرف|یکبارمصرف|1بار[\\s\\u200c]*مصرف|پویا|دوم(?:\\s*پویا)?|موقت(?:[\\s\\u200c]*ورود)?|ورود|عبور(?:[\\s\\u200c]*موقت)?|فعال[\\s\\u200c]*سازی|فعالسازی|شما)" +
+        "کد\\s*(?:ت[اأآ]یید(?:یه)?|ورود|فعال[\\s\\u200c]*سازی|احراز[\\s\\u200c]*هویت|صحت[\\s\\u200c]*سنجی|ثبت[\\s\\u200c]*نام|امنیتی|محرمانه|یک[\\s\\u200c]*بار[\\s\\u200c]*مصرف|یکبارمصرف|شما)" +
+        "|رمز\\s*(?:یک[\\s\\u200c]*بار[\\s\\u200c]*مصرف|یکبارمصرف|1بار[\\s\\u200c]*مصرف|پویا|دوم(?:\\s*پویا)?|موقت(?:[\\s\\u200c]*ورود)?|ورود|عبور(?:[\\s\\u200c]*موقت)?|فعال[\\s\\u200c]*سازی|فعالسازی|محرمانه|شما)" +
+        "|(?:یک|1)[\\s\\u200c]*بار[\\s\\u200c]*رمز" +
+        "|عدد[\\s\\u200c]*محرمانه" +
         "|\\b(?:verification|verify|auth|authentication|login|security|access|confirmation|activation)\\s*code\\b" +
         "|\\bone[\\s-]*time\\s*password\\b" +
         "|\\b(?:otp|passcode|pass\\s*code)\\b" +
@@ -55,8 +78,10 @@ object OtpExtractor {
 
     private const val SUFFIX_KEYWORD = (
         "(?:" +
-        "کد\\s*(?:ت[اأآ]یید|ورود|فعال[\\s\\u200c]*سازی|احراز[\\s\\u200c]*هویت|ثبت[\\s\\u200c]*نام)" +
-        "|رمز\\s*(?:یک[\\s\\u200c]*بار[\\s\\u200c]*مصرف|پویا|دوم|موقت|فعال[\\s\\u200c]*سازی|فعالسازی)" +
+        "کد\\s*(?:ت[اأآ]یید|ورود|فعال[\\s\\u200c]*سازی|احراز[\\s\\u200c]*هویت|ثبت[\\s\\u200c]*نام|محرمانه)" +
+        "|رمز\\s*(?:یک[\\s\\u200c]*بار[\\s\\u200c]*مصرف|پویا|دوم|موقت|فعال[\\s\\u200c]*سازی|فعالسازی|محرمانه)" +
+        "|(?:یک|1)[\\s\\u200c]*بار[\\s\\u200c]*رمز" +
+        "|عدد[\\s\\u200c]*محرمانه" +
         "|(?:is\\s*(?:your\\s*)?)?(?:[a-zA-Z0-9_-]+\\s*)?(?:verification|auth|login|security|confirmation|access|activation|steam|uber|instagram|telegram|whatsapp|discord|twitter|apple|google|github)?\\s*(?:code|passcode)\\b" +
         ")"
     )
@@ -77,7 +102,7 @@ object OtpExtractor {
      */
     fun extractOtp(rawText: String?): String? {
         if (rawText.isNullOrBlank()) return null
-        val text = normalizeDigits(rawText)
+        val text = normalizeForExtraction(rawText)
 
         // 1. Google format G-XXXXXX
         val gMatcher = GOOGLE_CODE_PATTERN.matcher(text)

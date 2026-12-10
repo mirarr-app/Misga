@@ -21,7 +21,7 @@ object PredefinedRules {
             FilterRule(
                 id = -102,
                 name = "Banking Dynamic Passwords (رمز پویا / رمز دوم / رمز یکبار مصرف)",
-                pattern = "(?i)(رمز\\s*(پویا|دوم|یکبار\\s*مصرف|یک\\s*بار\\s*مصرف|۱بار\\s*مصرف|موقت|ورود|عبور|فعالسازی|فعال\\s*سازی)|(one[ -]?time\\s*password|otp\\s*code|dynamic\\s*password))",
+                pattern = "(?i)(رمز\\s*(پویا|دوم|یکبار\\s*مصرف|یک\\s*بار\\s*مصرف|۱بار\\s*مصرف|موقت|ورود|عبور|فعالسازی|فعال\\s*سازی)|عدد\\s*محرمانه|(?:یک|1|۱)\\s*بار\\s*رمز|(one[ -]?time\\s*password|otp\\s*code|dynamic\\s*password))",
                 isRegex = true,
                 action = FilterAction.NORMAL,
                 listType = RuleListType.ALLOWLIST,
