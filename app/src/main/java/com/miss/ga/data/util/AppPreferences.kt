@@ -13,6 +13,9 @@ interface UserPreferences {
     var noSpamForContacts: Boolean
     var undoSendEnabled: Boolean
     var undoSendDelaySeconds: Int
+    var enableSwipeGestures: Boolean
+        get() = true
+        set(_) {}
     var recentSearches: List<String>
         get() = emptyList()
         set(_) {}
@@ -80,6 +83,12 @@ class AppPreferences(
             prefs.edit().putInt(KEY_UNDO_SEND_DELAY_SECONDS, value.coerceIn(3, 5)).apply()
         }
 
+    override var enableSwipeGestures: Boolean
+        get() = prefs.getBoolean(KEY_ENABLE_SWIPE_GESTURES, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_ENABLE_SWIPE_GESTURES, value).apply()
+        }
+
     var hasRequestedStartupPermissions: Boolean
         get() = prefs.getBoolean(KEY_HAS_REQUESTED_STARTUP_PERMISSIONS, false)
         set(value) {
@@ -103,6 +112,7 @@ class AppPreferences(
         const val KEY_NO_SPAM_FOR_CONTACTS = "no_spam_for_contacts"
         const val KEY_UNDO_SEND_ENABLED = "undo_send_enabled"
         const val KEY_UNDO_SEND_DELAY_SECONDS = "undo_send_delay_seconds"
+        const val KEY_ENABLE_SWIPE_GESTURES = "enable_swipe_gestures"
         const val KEY_HAS_REQUESTED_STARTUP_PERMISSIONS = "has_requested_startup_permissions"
         const val KEY_RECENT_SEARCHES = "recent_searches"
     }

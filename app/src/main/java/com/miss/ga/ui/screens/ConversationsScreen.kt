@@ -786,6 +786,7 @@ fun ConversationsScreen(
                     isSelectionMode = isSelectionMode,
                     simSlotMap = simSlotMap,
                     hasMultipleSims = hasMultipleSims,
+                    enableSwipeGestures = state.enableSwipeGestures,
                     onOpenChat = openChat,
                     onToggleSelect = viewModel::toggleSelectThread,
                     onEnterSelection = viewModel::enterSelectionMode,
@@ -1009,6 +1010,10 @@ fun ConversationsScreen(
             showNotificationDeleteAction = state.showNotificationDeleteAction,
             onToggleNotificationDeleteAction = { enabled ->
                 viewModel.setNotificationDeleteActionEnabled(enabled)
+            },
+            enableSwipeGestures = state.enableSwipeGestures,
+            onToggleSwipeGestures = { enabled ->
+                viewModel.setSwipeGesturesEnabled(enabled)
             },
             undoSendEnabled = state.undoSendEnabled,
             onToggleUndoSend = { enabled ->
@@ -1244,6 +1249,7 @@ private fun ConversationsInboxList(
     isSelectionMode: Boolean,
     simSlotMap: Map<Int, Int> = emptyMap(),
     hasMultipleSims: Boolean = false,
+    enableSwipeGestures: Boolean = true,
     onOpenChat: (ChatNav) -> Unit,
     onToggleSelect: (Long) -> Unit,
     onEnterSelection: (Long) -> Unit,
@@ -1265,6 +1271,7 @@ private fun ConversationsInboxList(
                 selectedIds = selectedIds,
                 isSelectionMode = isSelectionMode,
                 simSlotNumber = if (hasMultipleSims) simSlotMap[thread.subId] else null,
+                enableSwipeGestures = enableSwipeGestures,
                 onClick = {
                     if (isSelectionMode) {
                         onToggleSelect(thread.threadId)
@@ -1345,17 +1352,18 @@ private fun SwipeableConversationItem(
     selectedIds: Set<Long>,
     isSelectionMode: Boolean,
     simSlotNumber: Int?,
+    enableSwipeGestures: Boolean = true,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onAvatarClick: () -> Unit,
     onSwipeToggleRead: (ConversationThread) -> Unit,
     onSwipeDelete: (ConversationThread) -> Unit
 ) {
-    if (isSelectionMode) {
+    if (isSelectionMode || !enableSwipeGestures) {
         ConversationItem(
             thread = thread,
             selectedIds = selectedIds,
-            isSelectionMode = true,
+            isSelectionMode = isSelectionMode,
             simSlotNumber = simSlotNumber,
             onClick = onClick,
             onLongClick = onLongClick,

@@ -65,7 +65,8 @@ data class ConversationsUiState(
     val noSpamForContacts: Boolean = false,
     val blockedMutedCount: Int = 0,
     val undoSendEnabled: Boolean = false,
-    val undoSendDelaySeconds: Int = 4
+    val undoSendDelaySeconds: Int = 4,
+    val enableSwipeGestures: Boolean = true
 )
 
 class ConversationsViewModel(
@@ -95,7 +96,8 @@ class ConversationsViewModel(
             showSimFilter = userPreferences.showSimFilter,
             noSpamForContacts = userPreferences.noSpamForContacts,
             undoSendEnabled = userPreferences.undoSendEnabled,
-            undoSendDelaySeconds = userPreferences.undoSendDelaySeconds
+            undoSendDelaySeconds = userPreferences.undoSendDelaySeconds,
+            enableSwipeGestures = userPreferences.enableSwipeGestures
         )
     )
     val uiState: StateFlow<ConversationsUiState> = _uiState.asStateFlow()
@@ -176,7 +178,8 @@ class ConversationsViewModel(
             showSimFilter = userPreferences.showSimFilter,
             noSpamForContacts = userPreferences.noSpamForContacts,
             undoSendEnabled = userPreferences.undoSendEnabled,
-            undoSendDelaySeconds = userPreferences.undoSendDelaySeconds
+            undoSendDelaySeconds = userPreferences.undoSendDelaySeconds,
+            enableSwipeGestures = userPreferences.enableSwipeGestures
         )
         repository.invalidateLookupCaches()
         repository.simRepository.refreshSims()
@@ -750,6 +753,11 @@ class ConversationsViewModel(
         val clamped = seconds.coerceIn(3, 5)
         userPreferences.undoSendDelaySeconds = clamped
         _uiState.value = _uiState.value.copy(undoSendDelaySeconds = clamped)
+    }
+
+    fun setSwipeGesturesEnabled(enabled: Boolean) {
+        userPreferences.enableSwipeGestures = enabled
+        _uiState.value = _uiState.value.copy(enableSwipeGestures = enabled)
     }
 
     fun checkDefaultSmsStatus() {
