@@ -1,0 +1,5 @@
+• Redesigned search with filter chips, recent searches, contact/number matching, Persian normalization, and highlighted previews
+• Added in-chat search with match counter, navigation arrows, match list, and jump to latest
+• Shortened search hint for large font sizes
+• Added Mark as unread in multi-select and a toggle to disable swipe gestures in Customize
+• Fixed notification replies, expanded banking OTP and spam URL rules, and made Customize scrollable
