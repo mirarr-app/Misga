@@ -13,7 +13,8 @@ data class ChatNav(
     val contactName: String? = null,
     val initialMessageId: Long? = null,
     val initialBody: String? = null,
-    val initialSubId: Int = -1
+    val initialSubId: Int = -1,
+    val initialSearchQuery: String? = null
 ) : NavKey
 
 @Serializable

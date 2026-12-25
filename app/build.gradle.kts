@@ -14,8 +14,8 @@ android {
         applicationId = "com.miss.ga"
         minSdk = 26
         targetSdk = 36
-        versionCode = 39
-        versionName = "1.3.25"
+        versionCode = 40
+        versionName = "1.3.26"
     }
 
     signingConfigs {

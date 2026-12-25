@@ -36,6 +36,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.miss.ga.data.model.SmsMessage
+import com.miss.ga.data.util.SearchTextUtils
 import com.miss.ga.engine.OtpExtractor
 import com.miss.ga.theme.IncomingBubbleShape
 import com.miss.ga.theme.OutgoingBubbleShape
@@ -50,6 +51,7 @@ fun MessageBubble(
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
     isHighlighted: Boolean = false,
+    highlightQuery: String = "",
     simSlotNumber: Int? = null,
     useShamsi: Boolean = false,
     onToggleDateFormat: (() -> Unit)? = null,
@@ -119,7 +121,9 @@ fun MessageBubble(
                     isSent = isSent,
                     simSlotNumber = simSlotNumber,
                     onToggleDateFormat = onToggleDateFormat,
-                    selectable = false
+                    selectable = false,
+                    highlightQuery = highlightQuery,
+                    isHighlighted = isHighlighted
                 )
             }
         } else {
@@ -150,7 +154,9 @@ fun MessageBubble(
                     simSlotNumber = simSlotNumber,
                     onToggleDateFormat = onToggleDateFormat,
                     selectable = true,
-                    selectionResetKey = selectionResetKey
+                    selectionResetKey = selectionResetKey,
+                    highlightQuery = highlightQuery,
+                    isHighlighted = isHighlighted
                 )
             }
         }
@@ -170,16 +176,35 @@ private fun BubbleContent(
     simSlotNumber: Int?,
     onToggleDateFormat: (() -> Unit)?,
     selectable: Boolean,
-    selectionResetKey: Any = Unit
+    selectionResetKey: Any = Unit,
+    highlightQuery: String = "",
+    isHighlighted: Boolean = false
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
     val onLinkClick = rememberLinkClickHandler()
-    val annotatedBody = rememberLinkedText(
+    val linkedBody = rememberLinkedText(
         text = message.body,
         linkColor = linkColor,
         enableLinks = selectable,
         onLinkClick = onLinkClick
     )
+    val activeHighlightBg = MaterialTheme.colorScheme.tertiaryContainer
+    val passiveHighlightBg = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.5f)
+    val highlightBg = if (isHighlighted) activeHighlightBg else passiveHighlightBg
+    val highlightTextColor = MaterialTheme.colorScheme.onTertiaryContainer
+    val annotatedBody = remember(linkedBody, highlightQuery, isHighlighted, highlightBg, highlightTextColor) {
+        if (highlightQuery.isBlank()) {
+            linkedBody
+        } else {
+            SearchTextUtils.applySearchHighlights(
+                source = linkedBody,
+                query = highlightQuery,
+                highlightBackground = highlightBg,
+                highlightTextColor = highlightTextColor,
+                highlightFontWeight = FontWeight.Bold
+            )
+        }
+    }
 
     Column(
         modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)

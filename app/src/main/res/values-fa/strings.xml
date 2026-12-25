@@ -34,4 +34,41 @@
     <string name="swipe_mark_unread">خوانده نشده</string>
     <string name="swipe_delete">حذف</string>
     <string name="delete_conversation_confirm">این گفتگو حذف شود؟</string>
+
+    <!-- Search -->
+    <string name="search_placeholder">جستجو</string>
+    <string name="search_clear">پاک کردن جستجو</string>
+    <string name="search_back">بستن جستجو</string>
+    <string name="search_recent">جستجوهای اخیر</string>
+    <string name="search_clear_all">پاک کردن همه</string>
+    <string name="search_quick_filters">فیلترهای سریع</string>
+    <string name="search_filter_all">همه</string>
+    <string name="search_filter_unread">خوانده نشده</string>
+    <string name="search_filter_contacts">مخاطبین</string>
+    <string name="search_filter_otp">کدها</string>
+    <string name="search_filter_links">لینک‌ها</string>
+    <string name="search_filter_sent">ارسالی</string>
+    <string name="search_filter_spam">هرزنامه</string>
+    <string name="search_section_conversations">گفتگوها</string>
+    <string name="search_section_messages">پیام‌ها</string>
+    <string name="search_show_all_conversations">نمایش همه %1$d گفتگو</string>
+    <string name="search_show_fewer_conversations">نمایش کمتر</string>
+    <string name="search_min_chars_hint">برای جستجو داخل متن پیام‌ها حداقل ۲ حرف وارد کنید</string>
+    <string name="search_no_results_title">نتیجه‌ای یافت نشد</string>
+    <string name="search_no_results_query">نتیجه‌ای برای «%1$s» یافت نشد</string>
+    <string name="search_no_results_hint">عبارت دیگری امتحان کنید یا فیلترها را تغییر دهید</string>
+    <string name="search_scoped_to">جستجو در %1$s</string>
+    <string name="search_all_action">جستجو در همه</string>
+    <string name="search_clear_filters">حذف فیلترها</string>
+    <string name="search_you_prefix">شما: </string>
+    <string name="search_in_chat">جستجو در این گفتگو</string>
+    <string name="search_in_chat_placeholder">یافتن در گفتگو…</string>
+    <string name="search_no_matches">موردی یافت نشد</string>
+    <string name="search_searching">در حال جستجو…</string>
+    <string name="search_prev_match">مورد قبلی</string>
+    <string name="search_next_match">مورد بعدی</string>
+    <string name="search_match_counter">%1$d / %2$d</string>
+    <string name="search_match_counter_capped">%1$d / %2$d+</string>
+    <string name="search_toggle_match_list">مشاهده همه موارد</string>
+    <string name="search_jump_to_latest">آخرین پیام‌ها</string>
 </resources>

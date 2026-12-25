@@ -59,6 +59,7 @@ data class ConversationThread(
 ) {
     val isContact: Boolean get() = !contactName.isNullOrBlank()
     val isLastReceivedSpam: Boolean get() = lastMessageAction == FilterAction.SPAM
+    val isUnread: Boolean get() = (unreadCount > 0 || isMarkedUnread) && !isUnreadSpam
 }
 
 @Immutable
@@ -75,4 +76,39 @@ data class SearchMessageResult(
     val subId: Int = SubscriptionManager.INVALID_SUBSCRIPTION_ID,
     val photoUri: String? = null,
     val contactLookupUri: String? = null
-)
+) {
+    val isSent: Boolean
+        get() = type == Telephony.Sms.MESSAGE_TYPE_SENT ||
+            type == Telephony.Sms.MESSAGE_TYPE_OUTBOX ||
+            type == Telephony.Sms.MESSAGE_TYPE_FAILED ||
+            type == Telephony.Sms.MESSAGE_TYPE_QUEUED
+    val isInbox: Boolean get() = type == Telephony.Sms.MESSAGE_TYPE_INBOX
+    val isUnread: Boolean get() = !read && isInbox && !isSpam
+}
+
+@Immutable
+data class ThreadSearchMatch(
+    val messageId: Long,
+    val date: Long,
+    val body: String,
+    val type: Int,
+    val isSpam: Boolean = false,
+    val subId: Int = SubscriptionManager.INVALID_SUBSCRIPTION_ID,
+    val read: Boolean = true
+) {
+    val isSent: Boolean
+        get() = type == Telephony.Sms.MESSAGE_TYPE_SENT ||
+            type == Telephony.Sms.MESSAGE_TYPE_OUTBOX ||
+            type == Telephony.Sms.MESSAGE_TYPE_FAILED ||
+            type == Telephony.Sms.MESSAGE_TYPE_QUEUED
+}
+
+enum class SearchFilter {
+    ALL,
+    UNREAD,
+    CONTACTS,
+    OTP,
+    LINKS,
+    SENT,
+    SPAM
+}

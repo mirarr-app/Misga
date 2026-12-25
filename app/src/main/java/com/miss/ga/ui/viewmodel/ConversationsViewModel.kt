@@ -18,13 +18,17 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.miss.ga.data.db.MisgaDatabaseHelper
 import com.miss.ga.data.model.ConversationThread
+import com.miss.ga.data.model.SearchFilter
 import com.miss.ga.data.model.SearchMessageResult
 import com.miss.ga.data.model.SenderTab
 import com.miss.ga.data.model.SimInfo
 import com.miss.ga.data.repository.SmsRepository
 import com.miss.ga.data.util.AppPreferences
 import com.miss.ga.data.util.PhoneNumberKeys
+import com.miss.ga.data.util.SearchTextUtils
 import com.miss.ga.data.util.UserPreferences
+import com.miss.ga.engine.OtpExtractor
+import com.miss.ga.ui.util.LinkUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -42,6 +46,10 @@ data class ConversationsUiState(
     val filteredThreads: List<ConversationThread> = emptyList(),
     val matchingMessages: List<SearchMessageResult> = emptyList(),
     val searchQuery: String = "",
+    val searchFilter: SearchFilter = SearchFilter.ALL,
+    val isSearchCapped: Boolean = false,
+    val isSearchFocused: Boolean = false,
+    val recentSearches: List<String> = emptyList(),
     val showContactsOnly: Boolean = false,
     val isDefaultSmsApp: Boolean = false,
     val hasSmsPermission: Boolean = true,
@@ -70,6 +78,7 @@ class ConversationsViewModel(
     private val repository = SmsRepository(application, userPreferences)
     private val dbHelper = MisgaDatabaseHelper.getInstance(application)
     private var searchJob: Job? = null
+    private var rawMatchingMessages: List<SearchMessageResult> = emptyList()
     private var loadJob: Job? = null
     private var defaultSmsCheckJob: Job? = null
     private var observerDebounceJob: Job? = null
@@ -79,6 +88,7 @@ class ConversationsViewModel(
     private val _uiState = MutableStateFlow(
         ConversationsUiState(
             showContactsOnly = userPreferences.showContactsOnly,
+            recentSearches = userPreferences.recentSearches,
             enableDateTapShamsiToggle = userPreferences.enableDateTapShamsiToggle,
             showNotificationDeleteAction = userPreferences.showNotificationDeleteAction,
             showTabs = userPreferences.showTabs,
@@ -128,16 +138,31 @@ class ConversationsViewModel(
                 } else {
                     null
                 }
+                val filtered = filterThreads(
+                    threads = current.threads,
+                    query = current.searchQuery.trim(),
+                    selectedTabId = current.selectedTabId,
+                    tabs = current.tabs,
+                    selectedSimFilterSubId = validFilter,
+                    showTabs = current.showTabs,
+                    showSimFilter = current.showSimFilter,
+                    searchFilter = current.searchFilter
+                )
+                val filteredMessages = filterMatchingMessages(
+                    messages = rawMatchingMessages,
+                    selectedTabId = current.selectedTabId,
+                    tabs = current.tabs,
+                    selectedSimFilterSubId = validFilter,
+                    showTabs = current.showTabs,
+                    showSimFilter = current.showSimFilter,
+                    showContactsOnly = current.showContactsOnly,
+                    searchFilter = current.searchFilter
+                )
                 _uiState.value = current.copy(
                     availableSims = sims,
                     selectedSimFilterSubId = validFilter,
-                    filteredThreads = filterThreads(
-                        threads = current.threads,
-                        query = current.searchQuery.trim(),
-                        selectedTabId = current.selectedTabId,
-                        tabs = current.tabs,
-                        selectedSimFilterSubId = validFilter
-                    )
+                    filteredThreads = filtered,
+                    matchingMessages = filteredMessages
                 )
             }
         }
@@ -234,39 +259,53 @@ class ConversationsViewModel(
             } catch (e: Exception) {
                 emptyList()
             }
-            val query = _uiState.value.searchQuery.trim()
-            if (cached.isNotEmpty() && _uiState.value.threads.isEmpty()) {
-                _uiState.value = _uiState.value.copy(
+            val preLoadState = _uiState.value
+            val query = preLoadState.searchQuery.trim()
+            if (cached.isNotEmpty() && preLoadState.threads.isEmpty()) {
+                _uiState.value = preLoadState.copy(
                     isLoading = false,
                     threads = cached,
-                    filteredThreads = filterThreads(cached, query)
+                    filteredThreads = filterThreads(cached, query, preLoadState)
                 )
             } else {
-                val showLoading = !silent && _uiState.value.threads.isEmpty()
+                val showLoading = !silent && preLoadState.threads.isEmpty()
                 if (showLoading) {
-                    _uiState.value = _uiState.value.copy(isLoading = true)
+                    _uiState.value = preLoadState.copy(isLoading = true)
                 }
             }
 
             try {
                 val threads = repository.getThreads()
-                val currentQuery = _uiState.value.searchQuery.trim()
-                _uiState.value = _uiState.value.copy(
+                val afterLoadState = _uiState.value
+                val currentQuery = afterLoadState.searchQuery.trim()
+                val currentFilter = afterLoadState.searchFilter
+                _uiState.value = afterLoadState.copy(
                     isLoading = false,
                     threads = threads,
-                    filteredThreads = filterThreads(threads, currentQuery),
+                    filteredThreads = filterThreads(threads, currentQuery, afterLoadState),
                     error = null
                 )
                 lastLoadFinishedAt = System.currentTimeMillis()
-                if (currentQuery.length >= SEARCH_MIN_QUERY_LENGTH) {
-                    val messages = repository.searchAllMessages(currentQuery)
-                    _uiState.value = _uiState.value.copy(
-                        matchingMessages = messages,
-                        isSearching = false
-                    )
+                val shouldSearch = currentQuery.length >= SEARCH_MIN_QUERY_LENGTH || currentFilter != SearchFilter.ALL
+                if (shouldSearch) {
+                    if (searchJob?.isActive != true) {
+                        val response = repository.searchMessages(currentQuery, currentFilter)
+                        // Guard against stale results if the user changed query/filter or started a fresher search mid-load
+                        val latest = _uiState.value
+                        if (searchJob?.isActive != true && latest.searchQuery.trim() == currentQuery && latest.searchFilter == currentFilter) {
+                            rawMatchingMessages = response.results
+                            _uiState.value = latest.copy(
+                                matchingMessages = filterMatchingMessages(response.results, latest),
+                                isSearchCapped = response.isCapped,
+                                isSearching = false
+                            )
+                        }
+                    }
                 } else {
+                    rawMatchingMessages = emptyList()
                     _uiState.value = _uiState.value.copy(
                         matchingMessages = emptyList(),
+                        isSearchCapped = false,
                         isSearching = false
                     )
                 }
@@ -354,13 +393,31 @@ class ConversationsViewModel(
         }
     }
 
-    private fun threadMatchesTab(thread: ConversationThread, tab: SenderTab): Boolean {
+    private fun addressMatchesTab(address: String, tab: SenderTab): Boolean {
         if (tab.senderAddresses.isEmpty()) return false
-        val canonical = PhoneNumberKeys.canonical(thread.address)
+        val canonical = PhoneNumberKeys.canonical(address)
         if (canonical in tab.senderAddresses) return true
-        val keys = PhoneNumberKeys.keys(thread.address)
+        val keys = PhoneNumberKeys.keys(address)
         return keys.any { it in tab.senderAddresses }
     }
+
+    private fun threadMatchesTab(thread: ConversationThread, tab: SenderTab): Boolean =
+        addressMatchesTab(thread.address, tab)
+
+    private fun filterThreads(
+        threads: List<ConversationThread>,
+        query: String,
+        state: ConversationsUiState
+    ): List<ConversationThread> = filterThreads(
+        threads = threads,
+        query = query,
+        selectedTabId = state.selectedTabId,
+        tabs = state.tabs,
+        selectedSimFilterSubId = state.selectedSimFilterSubId,
+        showTabs = state.showTabs,
+        showSimFilter = state.showSimFilter,
+        searchFilter = state.searchFilter
+    )
 
     private fun filterThreads(
         threads: List<ConversationThread>,
@@ -369,7 +426,8 @@ class ConversationsViewModel(
         tabs: List<SenderTab> = _uiState.value.tabs,
         selectedSimFilterSubId: Int? = _uiState.value.selectedSimFilterSubId,
         showTabs: Boolean = _uiState.value.showTabs,
-        showSimFilter: Boolean = _uiState.value.showSimFilter
+        showSimFilter: Boolean = _uiState.value.showSimFilter,
+        searchFilter: SearchFilter = _uiState.value.searchFilter
     ): List<ConversationThread> {
         val tab = if (showTabs && selectedTabId != null) tabs.find { it.id == selectedTabId } else null
         val tabFiltered = if (tab != null) {
@@ -383,74 +441,247 @@ class ConversationsViewModel(
         } else {
             tabFiltered
         }
-        if (query.isBlank()) return simFiltered
-        return simFiltered.filter {
-            (it.contactName?.contains(query, ignoreCase = true) == true) ||
-                    it.address.contains(query, ignoreCase = true) ||
-                    it.snippet.contains(query, ignoreCase = true)
+        val filterScoped = when (searchFilter) {
+            SearchFilter.ALL -> simFiltered
+            SearchFilter.UNREAD -> simFiltered.filter { it.isUnread }
+            SearchFilter.CONTACTS -> simFiltered.filter { it.isContact }
+            SearchFilter.SPAM -> simFiltered.filter { it.hasSpam || it.isLastReceivedSpam }
+            // Message-level filters focus on individual matching messages rather than thread snippets
+            SearchFilter.OTP, SearchFilter.LINKS, SearchFilter.SENT -> emptyList()
+        }
+        if (query.isBlank()) return filterScoped
+        val queryDigits = PhoneNumberKeys.digitsOnly(query)
+        val phoneKeys = if (queryDigits.length >= 4 && query.none { it.isLetter() }) {
+            PhoneNumberKeys.keys(queryDigits).filter { it.length >= 4 }
+        } else {
+            emptyList()
+        }
+        return filterScoped.filter { thread ->
+            val phoneMatch = phoneKeys.isNotEmpty() && PhoneNumberKeys.digitsOnly(thread.address).let { addrDigits ->
+                phoneKeys.any { key -> addrDigits.contains(key) }
+            }
+            (thread.contactName != null && SearchTextUtils.containsNormalized(thread.contactName, query)) ||
+                SearchTextUtils.containsNormalized(thread.address, query) ||
+                SearchTextUtils.containsNormalized(PhoneNumberKeys.canonical(thread.address), query) ||
+                phoneMatch ||
+                SearchTextUtils.containsNormalized(thread.snippet, query) ||
+                (!thread.draft.isNullOrBlank() && SearchTextUtils.containsNormalized(thread.draft, query))
+        }
+    }
+
+    private fun filterMatchingMessages(
+        messages: List<SearchMessageResult>,
+        state: ConversationsUiState
+    ): List<SearchMessageResult> = filterMatchingMessages(
+        messages = messages,
+        selectedTabId = state.selectedTabId,
+        tabs = state.tabs,
+        selectedSimFilterSubId = state.selectedSimFilterSubId,
+        showTabs = state.showTabs,
+        showSimFilter = state.showSimFilter,
+        showContactsOnly = state.showContactsOnly,
+        searchFilter = state.searchFilter
+    )
+
+    private fun filterMatchingMessages(
+        messages: List<SearchMessageResult>,
+        selectedTabId: Long?,
+        tabs: List<SenderTab>,
+        selectedSimFilterSubId: Int?,
+        showTabs: Boolean,
+        showSimFilter: Boolean,
+        showContactsOnly: Boolean,
+        searchFilter: SearchFilter
+    ): List<SearchMessageResult> {
+        if (messages.isEmpty()) return emptyList()
+        val tab = if (showTabs && selectedTabId != null) tabs.find { it.id == selectedTabId } else null
+        val effectiveSubId = if (showSimFilter) selectedSimFilterSubId else null
+
+        return messages.filter { msg ->
+            if (tab != null && !addressMatchesTab(msg.address, tab)) return@filter false
+            if (effectiveSubId != null && msg.subId != effectiveSubId) return@filter false
+            if (showContactsOnly && msg.contactName.isNullOrBlank()) return@filter false
+            when (searchFilter) {
+                SearchFilter.ALL -> true
+                SearchFilter.UNREAD -> msg.isUnread
+                SearchFilter.CONTACTS -> !msg.contactName.isNullOrBlank()
+                SearchFilter.OTP -> OtpExtractor.extractOtp(msg.body) != null
+                SearchFilter.LINKS -> LinkUtils.extractLinks(msg.body).isNotEmpty()
+                SearchFilter.SENT -> msg.isSent
+                SearchFilter.SPAM -> msg.isSpam
+            }
         }
     }
 
     fun selectSimFilter(subId: Int?) {
         val current = _uiState.value
         if (current.selectedSimFilterSubId == subId) return
-        _uiState.value = current.copy(
-            selectedSimFilterSubId = subId,
+        val nextState = current.copy(selectedSimFilterSubId = subId)
+        _uiState.value = nextState.copy(
             filteredThreads = filterThreads(
                 threads = current.threads,
                 query = current.searchQuery.trim(),
                 selectedTabId = current.selectedTabId,
                 tabs = current.tabs,
                 selectedSimFilterSubId = subId
+            ),
+            matchingMessages = filterMatchingMessages(rawMatchingMessages, nextState)
+        )
+    }
+
+    fun setSearchFocused(focused: Boolean) {
+        if (_uiState.value.isSearchFocused == focused) return
+        _uiState.value = _uiState.value.copy(isSearchFocused = focused)
+    }
+
+    fun clearSearch() {
+        searchJob?.cancel()
+        rawMatchingMessages = emptyList()
+        val current = _uiState.value
+        _uiState.value = current.copy(
+            searchQuery = "",
+            searchFilter = SearchFilter.ALL,
+            isSearchFocused = false,
+            isSearching = false,
+            isSearchCapped = false,
+            matchingMessages = emptyList(),
+            filteredThreads = filterThreads(
+                threads = current.threads,
+                query = "",
+                searchFilter = SearchFilter.ALL
             )
         )
     }
 
-    fun onSearchQueryChanged(query: String) {
-        searchJob?.cancel()
-        val trimmed = query.trim()
-        if (trimmed.isBlank()) {
-            _uiState.value = _uiState.value.copy(
-                searchQuery = query,
-                filteredThreads = filterThreads(_uiState.value.threads, ""),
-                matchingMessages = emptyList(),
-                isSearching = false
-            )
-            return
-        }
+    fun clearSearchScope() {
+        val current = _uiState.value
+        val nextState = current.copy(
+            selectedTabId = null,
+            selectedSimFilterSubId = null
+        )
+        _uiState.value = nextState.copy(
+            filteredThreads = filterThreads(
+                threads = current.threads,
+                query = current.searchQuery.trim(),
+                selectedTabId = null,
+                selectedSimFilterSubId = null
+            ),
+            matchingMessages = filterMatchingMessages(rawMatchingMessages, nextState)
+        )
+    }
 
-        val filtered = filterThreads(_uiState.value.threads, trimmed)
-        if (trimmed.length < SEARCH_MIN_QUERY_LENGTH) {
-            _uiState.value = _uiState.value.copy(
+    fun setSearchFilter(filter: SearchFilter) {
+        val current = _uiState.value
+        if (current.searchFilter == filter) return
+        val nextState = current.copy(searchFilter = filter)
+        _uiState.value = nextState.copy(
+            filteredThreads = filterThreads(
+                threads = current.threads,
+                query = current.searchQuery.trim(),
+                searchFilter = filter
+            ),
+            matchingMessages = filterMatchingMessages(rawMatchingMessages, nextState)
+        )
+        triggerMessageSearch(query = current.searchQuery.trim(), filter = filter, debounceMs = 0L)
+    }
+
+    fun submitSearchQuery(query: String = _uiState.value.searchQuery) {
+        val trimmed = query.trim()
+        val current = _uiState.value
+        if (query != current.searchQuery) {
+            _uiState.value = current.copy(
+                searchQuery = query,
+                filteredThreads = filterThreads(current.threads, trimmed)
+            )
+        }
+        if (trimmed.length >= SEARCH_MIN_QUERY_LENGTH) {
+            recordRecentSearch(trimmed)
+        }
+        triggerMessageSearch(query = trimmed, filter = _uiState.value.searchFilter, debounceMs = 0L)
+    }
+
+    fun recordRecentSearch(query: String) {
+        val updated = SearchTextUtils.addRecentSearch(_uiState.value.recentSearches, query)
+        if (updated == _uiState.value.recentSearches) return
+        userPreferences.recentSearches = updated
+        _uiState.value = _uiState.value.copy(recentSearches = updated)
+    }
+
+    fun removeRecentSearch(query: String) {
+        val normTarget = SearchTextUtils.normalize(query)
+        val updated = _uiState.value.recentSearches.filter { SearchTextUtils.normalize(it) != normTarget }
+        userPreferences.recentSearches = updated
+        _uiState.value = _uiState.value.copy(recentSearches = updated)
+    }
+
+    fun clearRecentSearches() {
+        userPreferences.recentSearches = emptyList()
+        _uiState.value = _uiState.value.copy(recentSearches = emptyList())
+    }
+
+    fun onSearchQueryChanged(query: String) {
+        val trimmed = query.trim()
+        val current = _uiState.value
+        val filtered = filterThreads(current.threads, trimmed)
+        val shouldSearchMessages = trimmed.length >= SEARCH_MIN_QUERY_LENGTH || current.searchFilter != SearchFilter.ALL
+
+        if (!shouldSearchMessages) {
+            searchJob?.cancel()
+            rawMatchingMessages = emptyList()
+            _uiState.value = current.copy(
                 searchQuery = query,
                 filteredThreads = filtered,
                 matchingMessages = emptyList(),
+                isSearchCapped = false,
                 isSearching = false
             )
             return
         }
 
-        _uiState.value = _uiState.value.copy(
+        _uiState.value = current.copy(
             searchQuery = query,
             filteredThreads = filtered,
             isSearching = true
         )
+        triggerMessageSearch(query = trimmed, filter = current.searchFilter, debounceMs = SEARCH_DEBOUNCE_MS)
+    }
 
-        searchJob = viewModelScope.launch {
-            delay(200)
-            val messageResults = repository.searchAllMessages(trimmed)
+    private fun triggerMessageSearch(query: String, filter: SearchFilter, debounceMs: Long) {
+        searchJob?.cancel()
+        val shouldSearchMessages = query.length >= SEARCH_MIN_QUERY_LENGTH || filter != SearchFilter.ALL
+        if (!shouldSearchMessages) {
+            rawMatchingMessages = emptyList()
             _uiState.value = _uiState.value.copy(
-                matchingMessages = messageResults,
+                matchingMessages = emptyList(),
+                isSearchCapped = false,
+                isSearching = false
+            )
+            return
+        }
+        _uiState.value = _uiState.value.copy(isSearching = true)
+        searchJob = viewModelScope.launch {
+            if (debounceMs > 0L) delay(debounceMs)
+            val response = repository.searchMessages(query = query, filter = filter)
+            val latest = _uiState.value
+            if (latest.searchQuery.trim() != query || latest.searchFilter != filter) {
+                return@launch
+            }
+            rawMatchingMessages = response.results
+            _uiState.value = latest.copy(
+                matchingMessages = filterMatchingMessages(response.results, latest),
+                isSearchCapped = response.isCapped,
                 isSearching = false
             )
         }
     }
 
     fun toggleContactsOnly() {
-        val nextValue = !_uiState.value.showContactsOnly
+        val current = _uiState.value
+        val nextValue = !current.showContactsOnly
         userPreferences.showContactsOnly = nextValue
-        _uiState.value = _uiState.value.copy(
-            showContactsOnly = nextValue
+        val nextState = current.copy(showContactsOnly = nextValue)
+        _uiState.value = nextState.copy(
+            matchingMessages = filterMatchingMessages(rawMatchingMessages, nextState)
         )
     }
 
@@ -471,8 +702,8 @@ class ConversationsViewModel(
     fun setShowTabsEnabled(enabled: Boolean) {
         userPreferences.showTabs = enabled
         val current = _uiState.value
-        _uiState.value = current.copy(
-            showTabs = enabled,
+        val nextState = current.copy(showTabs = enabled)
+        _uiState.value = nextState.copy(
             filteredThreads = filterThreads(
                 threads = current.threads,
                 query = current.searchQuery.trim(),
@@ -481,15 +712,16 @@ class ConversationsViewModel(
                 selectedSimFilterSubId = current.selectedSimFilterSubId,
                 showTabs = enabled,
                 showSimFilter = current.showSimFilter
-            )
+            ),
+            matchingMessages = filterMatchingMessages(rawMatchingMessages, nextState)
         )
     }
 
     fun setShowSimFilterEnabled(enabled: Boolean) {
         userPreferences.showSimFilter = enabled
         val current = _uiState.value
-        _uiState.value = current.copy(
-            showSimFilter = enabled,
+        val nextState = current.copy(showSimFilter = enabled)
+        _uiState.value = nextState.copy(
             filteredThreads = filterThreads(
                 threads = current.threads,
                 query = current.searchQuery.trim(),
@@ -498,7 +730,8 @@ class ConversationsViewModel(
                 selectedSimFilterSubId = current.selectedSimFilterSubId,
                 showTabs = current.showTabs,
                 showSimFilter = enabled
-            )
+            ),
+            matchingMessages = filterMatchingMessages(rawMatchingMessages, nextState)
         )
     }
 
@@ -590,11 +823,14 @@ class ConversationsViewModel(
             }
             val updatedThreads = _uiState.value.threads.filter { it.threadId !in targetIds }
             val updatedFiltered = _uiState.value.filteredThreads.filter { it.threadId !in targetIds }
+            rawMatchingMessages = rawMatchingMessages.filter { it.threadId !in targetIds }
+            val updatedMessages = _uiState.value.matchingMessages.filter { it.threadId !in targetIds }
             selectedThreadIds.clear()
             isSelectionMode = false
             _uiState.value = _uiState.value.copy(
                 threads = updatedThreads,
                 filteredThreads = updatedFiltered,
+                matchingMessages = updatedMessages,
                 error = null
             )
             repository.saveCachedThreads(updatedThreads)
@@ -697,9 +933,12 @@ class ConversationsViewModel(
             if (success) {
                 val updatedThreads = _uiState.value.threads.filter { it.threadId != thread.threadId }
                 val updatedFiltered = _uiState.value.filteredThreads.filter { it.threadId != thread.threadId }
+                rawMatchingMessages = rawMatchingMessages.filter { it.threadId != thread.threadId }
+                val updatedMessages = _uiState.value.matchingMessages.filter { it.threadId != thread.threadId }
                 _uiState.value = _uiState.value.copy(
                     threads = updatedThreads,
-                    filteredThreads = updatedFiltered
+                    filteredThreads = updatedFiltered,
+                    matchingMessages = updatedMessages
                 )
                 repository.saveCachedThreads(updatedThreads)
                 onComplete()
@@ -716,10 +955,10 @@ class ConversationsViewModel(
             } else {
                 null
             }
-            _uiState.value = current.copy(
-                tabs = tabs,
-                selectedTabId = validSelectedTabId,
-                filteredThreads = filterThreads(current.threads, current.searchQuery.trim(), validSelectedTabId, tabs)
+            val nextState = current.copy(tabs = tabs, selectedTabId = validSelectedTabId)
+            _uiState.value = nextState.copy(
+                filteredThreads = filterThreads(current.threads, current.searchQuery.trim(), validSelectedTabId, tabs),
+                matchingMessages = filterMatchingMessages(rawMatchingMessages, nextState)
             )
         }
     }
@@ -727,9 +966,10 @@ class ConversationsViewModel(
     fun selectTab(tabId: Long?) {
         val current = _uiState.value
         if (current.selectedTabId == tabId) return
-        _uiState.value = current.copy(
-            selectedTabId = tabId,
-            filteredThreads = filterThreads(current.threads, current.searchQuery.trim(), tabId, current.tabs)
+        val nextState = current.copy(selectedTabId = tabId)
+        _uiState.value = nextState.copy(
+            filteredThreads = filterThreads(current.threads, current.searchQuery.trim(), tabId, current.tabs),
+            matchingMessages = filterMatchingMessages(rawMatchingMessages, nextState)
         )
     }
 
@@ -827,5 +1067,6 @@ class ConversationsViewModel(
 private const val SMS_OBSERVER_DEBOUNCE_MS = 400L
 private const val DRAFTS_REFRESH_DEBOUNCE_MS = 250L
 private const val SILENT_LOAD_MIN_INTERVAL_MS = 3_000L
+private const val SEARCH_DEBOUNCE_MS = 180L
 private const val SEARCH_MIN_QUERY_LENGTH = 2
 private const val SMS_PERMISSION_ERROR = "SMS permission required"

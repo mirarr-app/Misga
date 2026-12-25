@@ -57,6 +57,7 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SimCard
 import androidx.compose.material.icons.filled.Tune
@@ -115,6 +116,9 @@ import com.miss.ga.theme.SquircleCardShape
 import com.miss.ga.theme.SquircleMediumShape
 import com.miss.ga.ui.components.ContactProfileDialog
 import com.miss.ga.ui.components.ConversationAvatar
+import com.miss.ga.ui.components.InChatMatchesDropdown
+import com.miss.ga.ui.components.InChatSearchNavigatorBar
+import com.miss.ga.ui.components.InChatSearchTopBar
 import com.miss.ga.ui.components.MessageBubble
 import com.miss.ga.ui.components.SimToggleButton
 import com.miss.ga.ui.components.SmsSegmentCounter
@@ -140,7 +144,7 @@ fun ChatScreen(
 ) {
     val context = LocalContext.current
     val viewModel: ChatViewModel = viewModel(
-        key = "ChatViewModel_${nav.threadId}_${nav.address}_${nav.initialMessageId}"
+        key = "ChatViewModel_${nav.threadId}_${nav.address}_${nav.initialMessageId}_${nav.initialSearchQuery.orEmpty()}"
     ) {
         ChatViewModel(
             application = context.applicationContext as android.app.Application,
@@ -148,7 +152,8 @@ fun ChatScreen(
             initialAddress = nav.address,
             initialContactName = nav.contactName,
             initialMessageId = nav.initialMessageId,
-            initialSubId = nav.initialSubId
+            initialSubId = nav.initialSubId,
+            initialSearchQuery = nav.initialSearchQuery
         )
     }
 
@@ -208,15 +213,56 @@ fun ChatScreen(
     var highlightedMessageId by remember(nav.threadId, nav.address, nav.initialMessageId) {
         mutableStateOf(nav.initialMessageId)
     }
+    var isMatchListExpanded by remember { mutableStateOf(false) }
+    var shouldAutoFocusSearch by remember { mutableStateOf(false) }
 
-    BackHandler(enabled = isSelectionMode) {
-        viewModel.clearSelection()
+    LaunchedEffect(state.isSearchActive, state.searchQuery) {
+        if (!state.isSearchActive || state.searchQuery.trim().isEmpty()) {
+            isMatchListExpanded = false
+        }
     }
 
-    LaunchedEffect(highlightedMessageId, hasInitiallyScrolled) {
-        if (highlightedMessageId != null && hasInitiallyScrolled) {
+    BackHandler(enabled = isSelectionMode || state.isSearchActive) {
+        when {
+            isSelectionMode -> viewModel.clearSelection()
+            isMatchListExpanded -> isMatchListExpanded = false
+            state.isSearchActive -> {
+                shouldAutoFocusSearch = false
+                viewModel.closeSearch()
+            }
+        }
+    }
+
+    val activeSearchMatchMessageId = if (state.isSearchActive) {
+        state.searchMatches.getOrNull(state.activeSearchMatchIndex)?.messageId
+    } else null
+    val effectiveHighlightId = ChatViewModel.resolveEffectiveHighlightId(
+        isSearchActive = state.isSearchActive,
+        activeSearchMatchMessageId = activeSearchMatchMessageId,
+        highlightedMessageId = highlightedMessageId
+    )
+    val effectiveHighlightQuery = if (state.isSearchActive) state.searchQuery.trim() else ""
+
+    LaunchedEffect(highlightedMessageId, hasInitiallyScrolled, state.isSearchActive) {
+        if (highlightedMessageId != null && hasInitiallyScrolled && !state.isSearchActive) {
             kotlinx.coroutines.delay(2500)
             highlightedMessageId = null
+        }
+    }
+
+    LaunchedEffect(state.isLoading, state.pendingScrollToMessageId, state.messages) {
+        val targetId = state.pendingScrollToMessageId ?: return@LaunchedEffect
+        if (state.isLoading || state.messages.isEmpty()) return@LaunchedEffect
+        val chronologicalIndex = state.messages.indexOfFirst { it.id == targetId }
+        if (chronologicalIndex >= 0) {
+            val lazyIndex = state.messages.lastIndex - chronologicalIndex
+            if (hasInitiallyScrolled) {
+                listState.animateScrollToItem(lazyIndex)
+            } else {
+                listState.scrollToItem(lazyIndex)
+                hasInitiallyScrolled = true
+            }
+            viewModel.consumePendingScroll()
         }
     }
 
@@ -241,9 +287,22 @@ fun ChatScreen(
                 if (chronologicalIndex >= 0) {
                     // reverseLayout lists newest first, so invert the chronological index
                     listState.scrollToItem(state.messages.lastIndex - chronologicalIndex)
+                    if (state.pendingScrollToMessageId == initialId) {
+                        viewModel.consumePendingScroll()
+                    }
                 }
+            } else if (state.pendingScrollToMessageId != null &&
+                state.messages.any { it.id == state.pendingScrollToMessageId }
+            ) {
+                return@LaunchedEffect
             }
             hasInitiallyScrolled = true
+            previousOldestId = oldestMessageId
+            previousNewestId = newestMessageId
+            return@LaunchedEffect
+        }
+
+        if (previousOldestId == null && previousNewestId == null) {
             previousOldestId = oldestMessageId
             previousNewestId = newestMessageId
             return@LaunchedEffect
@@ -380,6 +439,56 @@ fun ChatScreen(
                         containerColor = MaterialTheme.colorScheme.surface
                     )
                 )
+            } else if (state.isSearchActive) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    InChatSearchTopBar(
+                        query = state.searchQuery,
+                        isSearching = state.isSearchingInThread,
+                        onQueryChange = { viewModel.onSearchQueryChanged(it) },
+                        onCloseClick = {
+                            isMatchListExpanded = false
+                            shouldAutoFocusSearch = false
+                            viewModel.closeSearch()
+                        },
+                        onSubmit = {
+                            isMatchListExpanded = false
+                            viewModel.submitSearch()
+                        },
+                        autoFocus = shouldAutoFocusSearch
+                    )
+                    if (state.searchQuery.trim().isNotEmpty()) {
+                        InChatSearchNavigatorBar(
+                            query = state.searchQuery,
+                            isSearching = state.isSearchingInThread,
+                            isLoadingWindow = state.isLoadingMatchWindow,
+                            matchCount = state.searchMatches.size,
+                            activeIndex = state.activeSearchMatchIndex,
+                            isCapped = state.isSearchCapped,
+                            isMatchListExpanded = isMatchListExpanded,
+                            onToggleMatchList = { isMatchListExpanded = !isMatchListExpanded },
+                            onPrevOlder = {
+                                isMatchListExpanded = false
+                                viewModel.goToNextOlderMatch()
+                            },
+                            onNextNewer = {
+                                isMatchListExpanded = false
+                                viewModel.goToNextNewerMatch()
+                            }
+                        )
+                        InChatMatchesDropdown(
+                            visible = isMatchListExpanded,
+                            matches = state.searchMatches,
+                            activeIndex = state.activeSearchMatchIndex,
+                            query = state.searchQuery,
+                            senderDisplayName = senderDisplayName(state.contactName, state.address),
+                            showShamsiDate = state.showShamsiDate,
+                            onMatchClick = { index ->
+                                isMatchListExpanded = false
+                                viewModel.jumpToSearchMatch(index)
+                            }
+                        )
+                    }
+                }
             } else {
                 TopAppBar(
                     title = {
@@ -428,6 +537,25 @@ fun ChatScreen(
                         }
                     },
                     actions = {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.padding(end = 6.dp)
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    shouldAutoFocusSearch = true
+                                    viewModel.openSearch()
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Search,
+                                    contentDescription = stringResource(R.string.search_in_chat),
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+
                         // Call Button (visible only if sender address is a callable phone number)
                         if (ContactUtils.isCallable(state.address)) {
                             Surface(
@@ -470,7 +598,12 @@ fun ChatScreen(
             }
         },
         bottomBar = {
-            Surface(
+            AnimatedVisibility(
+                visible = !state.isSearchActive,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Surface(
                 tonalElevation = 4.dp,
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 modifier = Modifier
@@ -628,6 +761,7 @@ fun ChatScreen(
                     }
                 }
             }
+            }
         },
         modifier = modifier
     ) { innerPadding ->
@@ -681,7 +815,8 @@ fun ChatScreen(
                     messages = state.messages,
                     availableSims = state.availableSims,
                     listState = listState,
-                    highlightedMessageId = highlightedMessageId,
+                    highlightedMessageId = effectiveHighlightId,
+                    highlightQuery = effectiveHighlightQuery,
                     showShamsiDate = state.showShamsiDate,
                     isLoadingOlder = state.isLoadingOlder,
                     enableDateTapShamsiToggle = state.enableDateTapShamsiToggle,
@@ -700,9 +835,9 @@ fun ChatScreen(
                 )
             }
 
-            // M3E Scroll to Bottom Floating Action Button
+            // M3E Scroll to Bottom / Jump to Latest Floating Action Button
             AnimatedVisibility(
-                visible = isScrolledUp,
+                visible = isScrolledUp || state.hasMoreNewer,
                 enter = fadeIn() + scaleIn(
                     animationSpec = spring(
                         dampingRatio = Spring.DampingRatioMediumBouncy,
@@ -714,27 +849,46 @@ fun ChatScreen(
                     .align(Alignment.BottomEnd)
                     .padding(end = 16.dp, bottom = 12.dp)
             ) {
-                SmallFloatingActionButton(
-                    onClick = {
-                        coroutineScope.launch {
-                            if (state.messages.isNotEmpty()) {
-                                listState.animateScrollToItem(0)
+                if (state.hasMoreNewer) {
+                    FilledTonalButton(
+                        onClick = { viewModel.jumpToLatest() },
+                        shape = PillShape
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowDown,
+                            contentDescription = stringResource(R.string.search_jump_to_latest),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.search_jump_to_latest),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                } else {
+                    SmallFloatingActionButton(
+                        onClick = {
+                            coroutineScope.launch {
+                                if (state.messages.isNotEmpty()) {
+                                    listState.animateScrollToItem(0)
+                                }
                             }
-                        }
-                    },
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    contentColor = MaterialTheme.colorScheme.primary,
-                    shape = CircleShape,
-                    elevation = FloatingActionButtonDefaults.elevation(
-                        defaultElevation = 4.dp,
-                        pressedElevation = 6.dp
-                    )
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.KeyboardArrowDown,
-                        contentDescription = "Scroll to bottom",
-                        modifier = Modifier.size(24.dp)
-                    )
+                        },
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        contentColor = MaterialTheme.colorScheme.primary,
+                        shape = CircleShape,
+                        elevation = FloatingActionButtonDefaults.elevation(
+                            defaultElevation = 4.dp,
+                            pressedElevation = 6.dp
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowDown,
+                            contentDescription = "Scroll to bottom",
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                 }
             }
         }
@@ -1006,6 +1160,7 @@ private fun ChatMessageList(
     availableSims: List<SimInfo>,
     listState: LazyListState,
     highlightedMessageId: Long?,
+    highlightQuery: String = "",
     isLoadingOlder: Boolean,
     showShamsiDate: Boolean,
     enableDateTapShamsiToggle: Boolean = true,
@@ -1053,6 +1208,7 @@ private fun ChatMessageList(
                 SpamMessagePill(
                     message = message,
                     isHighlighted = isHighlighted,
+                    highlightQuery = highlightQuery,
                     simSlotNumber = simSlotNumber,
                     useShamsi = showShamsiDate,
                     onToggleDateFormat = onDateTapAction,
@@ -1070,6 +1226,7 @@ private fun ChatMessageList(
                 MessageBubble(
                     message = message,
                     isHighlighted = isHighlighted,
+                    highlightQuery = highlightQuery,
                     simSlotNumber = simSlotNumber,
                     useShamsi = showShamsiDate,
                     onToggleDateFormat = onDateTapAction,

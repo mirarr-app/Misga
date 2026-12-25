@@ -51,6 +51,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.miss.ga.data.model.SmsMessage
+import com.miss.ga.data.util.SearchTextUtils
 import com.miss.ga.engine.OtpExtractor
 import com.miss.ga.theme.PillShape
 import com.miss.ga.theme.SpamCardShape
@@ -74,6 +75,7 @@ fun SpamMessagePill(
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
     isHighlighted: Boolean = false,
+    highlightQuery: String = "",
     simSlotNumber: Int? = null,
     useShamsi: Boolean = false,
     onToggleDateFormat: (() -> Unit)? = null,
@@ -219,12 +221,31 @@ fun SpamMessagePill(
                     ) {
                         val linkColor = MaterialTheme.colorScheme.primary
                         val onLinkClick = rememberLinkClickHandler()
-                        val annotatedBody = rememberLinkedText(
+                        val linkedBody = rememberLinkedText(
                             text = message.body,
                             linkColor = linkColor,
                             enableLinks = !isSelectionMode,
                             onLinkClick = onLinkClick
                         )
+                        val highlightBg = if (isHighlighted) {
+                            MaterialTheme.colorScheme.tertiaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f)
+                        }
+                        val highlightTextColor = MaterialTheme.colorScheme.onTertiaryContainer
+                        val annotatedBody = remember(linkedBody, highlightQuery, isHighlighted, highlightBg, highlightTextColor) {
+                            if (highlightQuery.isBlank()) {
+                                linkedBody
+                            } else {
+                                SearchTextUtils.applySearchHighlights(
+                                    source = linkedBody,
+                                    query = highlightQuery,
+                                    highlightBackground = highlightBg,
+                                    highlightTextColor = highlightTextColor,
+                                    highlightFontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
                         SelectionContainer {
                             Text(
                                 text = annotatedBody,

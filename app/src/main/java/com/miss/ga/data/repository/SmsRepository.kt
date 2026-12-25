@@ -18,21 +18,26 @@ import com.miss.ga.data.db.SpamMetaWrite
 import com.miss.ga.data.model.ConversationThread
 import com.miss.ga.data.model.FilterAction
 import com.miss.ga.data.model.PreferredSimMode
+import com.miss.ga.data.model.SearchFilter
 import com.miss.ga.data.model.SearchMessageResult
 import com.miss.ga.data.model.SenderPreference
 import com.miss.ga.data.model.SenderTab
 import com.miss.ga.data.model.SmsMessage
+import com.miss.ga.data.model.ThreadSearchMatch
 import com.miss.ga.data.telephony.SimRepository
 import com.miss.ga.data.util.AppPreferences
 import com.miss.ga.data.util.PhoneNumberKeys
+import com.miss.ga.data.util.SearchTextUtils
 import com.miss.ga.data.util.UserPreferences
 import com.miss.ga.engine.FilterRulesCache
 import com.miss.ga.engine.IncomingSmsPolicy
 import com.miss.ga.engine.NotificationHelper
+import com.miss.ga.engine.OtpExtractor
 import com.miss.ga.engine.PreparedFilterRules
 import com.miss.ga.engine.SmsFilterEngine
 import com.miss.ga.receiver.SmsSendTracker
 import com.miss.ga.receiver.SmsSentReceiver
+import com.miss.ga.ui.util.LinkUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -491,78 +496,281 @@ class SmsRepository(
                 }
             }
 
-            val spamMeta = dbHelper.getSpamMetaMapForIds(rawRows.map { it.id })
-            val cache = FilterRulesCache.getInstance(dbHelper)
-            val preparedRules = cache.preparedRules()
-            val senderPref = cache.senderPreference(address)
-            val pendingSpamMarks = mutableListOf<SpamMetaWrite>()
-            val isContact = !resolveContactName(address).isNullOrBlank()
-
-            for (row in rawRows) {
-                val meta = spamMeta[row.id]
-                val isSpam: Boolean
-                val matchedRule: String?
-                val isRevealed: Boolean
-
-                if (meta != null) {
-                    isSpam = if (userPreferences.noSpamForContacts && isContact) false else meta.action == FilterAction.SPAM
-                    matchedRule = meta.matchedRuleName
-                    isRevealed = meta.isRevealed
-                } else if (row.type == Telephony.Sms.MESSAGE_TYPE_INBOX) {
-                    val eval = SmsFilterEngine.evaluateMessage(
-                        sender = row.address,
-                        body = row.body,
-                        prepared = preparedRules,
-                        senderPreference = senderPref,
-                        isContact = isContact,
-                        noSpamForContacts = userPreferences.noSpamForContacts
-                    )
-                    isSpam = eval.action == FilterAction.SPAM
-                    matchedRule = eval.matchedRuleName
-                    isRevealed = false
-                    if (eval.action != FilterAction.NORMAL) {
-                        pendingSpamMarks.add(
-                            SpamMetaWrite(
-                                messageId = row.id,
-                                address = row.address,
-                                matchedRuleName = matchedRule,
-                                action = eval.action
-                            )
-                        )
-                    }
-                } else {
-                    isSpam = false
-                    matchedRule = null
-                    isRevealed = false
-                }
-
-                messages.add(
-                    SmsMessage(
-                        id = row.id,
-                        threadId = row.threadId,
-                        address = row.address,
-                        body = row.body,
-                        date = row.date,
-                        type = row.type,
-                        read = row.read,
-                        isSpam = isSpam,
-                        matchedRuleName = matchedRule,
-                        isRevealed = isRevealed,
-                        status = row.status,
-                        subId = row.subId
-                    )
-                )
-            }
-
-            if (pendingSpamMarks.isNotEmpty()) {
-                dbHelper.saveMessagesFilterMeta(pendingSpamMarks)
-            }
+            messages.addAll(hydrateRawMessages(rawRows, address))
         } catch (e: Exception) {
             Log.e(TAG, "Error reading messages for thread $threadId", e)
         }
 
         messages.reverse()
         messages
+    }
+
+    private suspend fun hydrateRawMessages(
+        rawRows: List<RawSmsRow>,
+        fallbackAddress: String
+    ): List<SmsMessage> {
+        if (rawRows.isEmpty()) return emptyList()
+        val spamMeta = dbHelper.getSpamMetaMapForIds(rawRows.map { it.id })
+        val cache = FilterRulesCache.getInstance(dbHelper)
+        val preparedRules = cache.preparedRules()
+        val senderPref = cache.senderPreference(fallbackAddress)
+        val pendingSpamMarks = mutableListOf<SpamMetaWrite>()
+        val isContact = !resolveContactName(fallbackAddress).isNullOrBlank()
+        val hydrated = ArrayList<SmsMessage>(rawRows.size)
+
+        for (row in rawRows) {
+            val meta = spamMeta[row.id]
+            val isSpam: Boolean
+            val matchedRule: String?
+            val isRevealed: Boolean
+
+            if (meta != null) {
+                isSpam = if (userPreferences.noSpamForContacts && isContact) false else meta.action == FilterAction.SPAM
+                matchedRule = meta.matchedRuleName
+                isRevealed = meta.isRevealed
+            } else if (row.type == Telephony.Sms.MESSAGE_TYPE_INBOX) {
+                val eval = SmsFilterEngine.evaluateMessage(
+                    sender = row.address,
+                    body = row.body,
+                    prepared = preparedRules,
+                    senderPreference = senderPref,
+                    isContact = isContact,
+                    noSpamForContacts = userPreferences.noSpamForContacts
+                )
+                isSpam = eval.action == FilterAction.SPAM
+                matchedRule = eval.matchedRuleName
+                isRevealed = false
+                if (eval.action != FilterAction.NORMAL) {
+                    pendingSpamMarks.add(
+                        SpamMetaWrite(
+                            messageId = row.id,
+                            address = row.address,
+                            matchedRuleName = matchedRule,
+                            action = eval.action
+                        )
+                    )
+                }
+            } else {
+                isSpam = false
+                matchedRule = null
+                isRevealed = false
+            }
+
+            hydrated.add(
+                SmsMessage(
+                    id = row.id,
+                    threadId = row.threadId,
+                    address = row.address,
+                    body = row.body,
+                    date = row.date,
+                    type = row.type,
+                    read = row.read,
+                    isSpam = isSpam,
+                    matchedRuleName = matchedRule,
+                    isRevealed = isRevealed,
+                    status = row.status,
+                    subId = row.subId
+                )
+            )
+        }
+
+        if (pendingSpamMarks.isNotEmpty()) {
+            dbHelper.saveMessagesFilterMeta(pendingSpamMarks)
+        }
+        return hydrated
+    }
+
+    /**
+     * Fetches a thread's messages around [targetDate] / [targetMessageId] so jumping to a
+     * very old search match completes in 1-2 queries instead of dozens of serial pages.
+     *
+     * If the gap between [targetDate] and [existingOldestDate] is <= [maxContiguousNewer],
+     * the returned messages are continuous with the already-loaded list. Otherwise a
+     * centered window is returned with `hasMoreNewer = true` and `isContinuousWithLatest = false`.
+     */
+    suspend fun getMessagesForThreadAround(
+        threadId: Long,
+        address: String,
+        targetMessageId: Long,
+        targetDate: Long?,
+        existingOldestDate: Long? = null,
+        maxContiguousNewer: Int = 1500,
+        contextCount: Int = 50
+    ): ThreadMessageWindow = withContext(Dispatchers.IO) {
+        val contentResolver = context.contentResolver
+        val uri = Telephony.Sms.CONTENT_URI
+        val projection = arrayOf(
+            Telephony.Sms._ID,
+            Telephony.Sms.THREAD_ID,
+            Telephony.Sms.ADDRESS,
+            Telephony.Sms.BODY,
+            Telephony.Sms.DATE,
+            Telephony.Sms.TYPE,
+            Telephony.Sms.READ,
+            Telephony.Sms.STATUS,
+            Telephony.Sms.SUBSCRIPTION_ID
+        )
+
+        val effectiveThreadId = if (threadId <= 0 && address.isNotBlank()) {
+            getOrCreateThreadId(address)
+        } else {
+            threadId
+        }
+
+        val (scopeSelection, scopeArgs) = buildThreadScopeSelection(effectiveThreadId, address)
+        if (scopeArgs.isEmpty()) {
+            return@withContext ThreadMessageWindow(emptyList(), hasMoreOlder = false, hasMoreNewer = false, isContinuousWithLatest = true)
+        }
+
+        // Resolve targetDate if caller only knew the messageId (e.g. from external navigation)
+        val resolvedTargetDate = targetDate ?: try {
+            contentResolver.query(
+                uri,
+                arrayOf(Telephony.Sms.DATE),
+                "${Telephony.Sms._ID} = ?",
+                arrayOf(targetMessageId.toString()),
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getLong(0) else null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to resolve date for target message $targetMessageId", e)
+            null
+        } ?: return@withContext ThreadMessageWindow(emptyList(), hasMoreOlder = false, hasMoreNewer = false, isContinuousWithLatest = true)
+
+        fun readRows(
+            extraSelection: String,
+            extraArgs: Array<String>,
+            sortOrder: String,
+            limit: Int
+        ): List<RawSmsRow> {
+            val rows = mutableListOf<RawSmsRow>()
+            val selection = "$scopeSelection AND $extraSelection"
+            val args = scopeArgs + extraArgs
+            val queryUri = uri.buildUpon().appendQueryParameter("limit", (limit + 20).toString()).build()
+            val cursor = try {
+                contentResolver.query(queryUri, projection, selection, args, sortOrder)
+            } catch (_: Exception) {
+                contentResolver.query(uri, projection, selection, args, sortOrder)
+            }
+            cursor?.use {
+                val idIdx = it.getColumnIndexOrThrow(Telephony.Sms._ID)
+                val threadIdIdx = it.getColumnIndexOrThrow(Telephony.Sms.THREAD_ID)
+                val addrIdx = it.getColumnIndexOrThrow(Telephony.Sms.ADDRESS)
+                val bodyIdx = it.getColumnIndexOrThrow(Telephony.Sms.BODY)
+                val dateIdx = it.getColumnIndexOrThrow(Telephony.Sms.DATE)
+                val typeIdx = it.getColumnIndexOrThrow(Telephony.Sms.TYPE)
+                val readIdx = it.getColumnIndexOrThrow(Telephony.Sms.READ)
+                val statusIdx = it.getColumnIndexOrThrow(Telephony.Sms.STATUS)
+                val subIdIdx = it.getColumnIndex(Telephony.Sms.SUBSCRIPTION_ID)
+
+                while (it.moveToNext() && rows.size < limit) {
+                    val addr = it.getString(addrIdx) ?: address
+                    val body = it.getString(bodyIdx) ?: ""
+                    if (IncomingSmsPolicy.isGhostConversation(addr, body)) continue
+                    val subId = if (subIdIdx >= 0 && !it.isNull(subIdIdx)) {
+                        it.getInt(subIdIdx)
+                    } else {
+                        SubscriptionManager.INVALID_SUBSCRIPTION_ID
+                    }
+                    rows.add(
+                        RawSmsRow(
+                            id = it.getLong(idIdx),
+                            threadId = it.getLong(threadIdIdx),
+                            address = addr,
+                            body = body,
+                            date = it.getLong(dateIdx),
+                            type = it.getInt(typeIdx),
+                            read = it.getInt(readIdx) == 1,
+                            status = it.getInt(statusIdx),
+                            subId = subId
+                        )
+                    )
+                }
+            }
+            return rows
+        }
+
+        try {
+            val targetDateArg = resolvedTargetDate.toString()
+            val targetIdArg = targetMessageId.toString()
+            // Older side using (date, _id) tuple so timestamp ties never drop targetMessageId
+            val olderRows = readRows(
+                extraSelection = "(${Telephony.Sms.DATE} < ? OR (${Telephony.Sms.DATE} = ? AND ${Telephony.Sms._ID} <= ?))",
+                extraArgs = arrayOf(targetDateArg, targetDateArg, targetIdArg),
+                sortOrder = "${Telephony.Sms.DATE} DESC, ${Telephony.Sms._ID} DESC",
+                limit = contextCount + 1
+            )
+            val hasMoreOlder = olderRows.size > contextCount
+
+            // Newer side: try loading continuously up to existingOldestDate (or latest)
+            val newerBaseSelection = "(${Telephony.Sms.DATE} > ? OR (${Telephony.Sms.DATE} = ? AND ${Telephony.Sms._ID} >= ?))"
+            val newerSelection: String
+            val newerArgs: Array<String>
+            if (existingOldestDate != null) {
+                newerSelection = "$newerBaseSelection AND ${Telephony.Sms.DATE} <= ?"
+                newerArgs = arrayOf(targetDateArg, targetDateArg, targetIdArg, existingOldestDate.toString())
+            } else {
+                newerSelection = newerBaseSelection
+                newerArgs = arrayOf(targetDateArg, targetDateArg, targetIdArg)
+            }
+
+            val contiguousNewer = readRows(
+                extraSelection = newerSelection,
+                extraArgs = newerArgs,
+                sortOrder = "${Telephony.Sms.DATE} DESC, ${Telephony.Sms._ID} DESC",
+                limit = maxContiguousNewer + 1
+            )
+
+            val byId = LinkedHashMap<Long, RawSmsRow>()
+            val isContinuous: Boolean
+            val hasMoreNewer: Boolean
+
+            if (contiguousNewer.size <= maxContiguousNewer) {
+                for (row in contiguousNewer) byId[row.id] = row
+                for (row in olderRows) byId.putIfAbsent(row.id, row)
+                isContinuous = true
+                hasMoreNewer = false
+            } else {
+                // Huge gap: load a fast centered window instead of pulling thousands of rows
+                val windowNewer = readRows(
+                    extraSelection = newerBaseSelection,
+                    extraArgs = arrayOf(targetDateArg, targetDateArg, targetIdArg),
+                    sortOrder = "${Telephony.Sms.DATE} ASC, ${Telephony.Sms._ID} ASC",
+                    limit = contextCount + 1
+                )
+                for (row in olderRows) byId[row.id] = row
+                for (row in windowNewer) byId.putIfAbsent(row.id, row)
+                isContinuous = false
+                hasMoreNewer = true
+            }
+
+            val sortedRows = byId.values.sortedWith(
+                compareBy<RawSmsRow> { it.date }.thenBy { it.id }
+            )
+            val hydrated = hydrateRawMessages(sortedRows, address)
+            ThreadMessageWindow(
+                messages = hydrated,
+                hasMoreOlder = hasMoreOlder,
+                hasMoreNewer = hasMoreNewer,
+                isContinuousWithLatest = isContinuous
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Error loading window around message $targetMessageId for thread $threadId", e)
+            ThreadMessageWindow(emptyList(), hasMoreOlder = true, hasMoreNewer = false, isContinuousWithLatest = true)
+        }
+    }
+
+    private fun buildThreadScopeSelection(threadId: Long, address: String): Pair<String, Array<String>> {
+        if (threadId > 0L) {
+            return "${Telephony.Sms.THREAD_ID} = ?" to arrayOf(threadId.toString())
+        }
+        val candidateAddrs = (PhoneNumberKeys.keys(address) + address).filter { it.isNotBlank() }.distinct()
+        if (candidateAddrs.isEmpty()) return "" to emptyArray()
+        val placeholders = candidateAddrs.joinToString(",") { "?" }
+        return "${Telephony.Sms.ADDRESS} IN ($placeholders)" to candidateAddrs.toTypedArray()
     }
 
     suspend fun getLatestMessageSubId(
@@ -1114,16 +1322,35 @@ class SmsRepository(
         }
     }
 
-    suspend fun searchAllMessages(query: String): List<SearchMessageResult> = withContext(Dispatchers.IO) {
-        val trimmedQuery = query.trim()
-        if (trimmedQuery.length < 2) return@withContext emptyList()
-        val results = mutableListOf<SearchMessageResult>()
-        val contentResolver = context.contentResolver
+    suspend fun searchAllMessages(query: String): List<SearchMessageResult> =
+        searchMessages(query = query, filter = SearchFilter.ALL).results
 
+    /**
+     * Optimized general message search supporting:
+     * - Persian/Arabic letter, diacritic, ZWNJ, and digit normalization
+     * - Escaped SQLite LIKE patterns (with safe fallback if an OEM provider rejects ESCAPE)
+     * - Contact name resolution so searching a contact name also finds their messages
+     * - Empty-query quick filter browsing (UNREAD, OTP, LINKS, SENT, SPAM)
+     */
+    suspend fun searchMessages(
+        query: String,
+        filter: SearchFilter = SearchFilter.ALL,
+        limit: Int = SEARCH_RESULT_LIMIT
+    ): MessageSearchResponse = withContext(Dispatchers.IO) {
+        val trimmedQuery = query.trim()
+        val isFilterBrowse = trimmedQuery.isEmpty() && filter != SearchFilter.ALL
+        if (!isFilterBrowse && trimmedQuery.length < 2) {
+            return@withContext MessageSearchResponse(emptyList(), isCapped = false)
+        }
+
+        val contentResolver = context.contentResolver
+        val scanLimit = if (isFilterBrowse || filter != SearchFilter.ALL) {
+            FILTER_BROWSE_SCAN_LIMIT
+        } else {
+            limit * 4
+        }
         val uri = Telephony.Sms.CONTENT_URI.buildUpon()
-            // Push the cap into the provider query instead of scanning the whole inbox.
-            // Headroom above SEARCH_RESULT_CAP absorbs ghost/sent rows filtered in Kotlin.
-            .appendQueryParameter("limit", (SEARCH_RESULT_LIMIT * 4).toString())
+            .appendQueryParameter("limit", scanLimit.toString())
             .build()
         val projection = arrayOf(
             Telephony.Sms._ID,
@@ -1136,59 +1363,138 @@ class SmsRepository(
             Telephony.Sms.SUBSCRIPTION_ID
         )
 
-        val selection = "${Telephony.Sms.BODY} LIKE ? OR ${Telephony.Sms.ADDRESS} LIKE ?"
-        val selectionArgs = arrayOf("%$trimmedQuery%", "%$trimmedQuery%")
-
         try {
             val contactDetails = loadContactDetailMap()
             val contactNames = contactDetails.mapValues { it.value.name }
-            val cursor = contentResolver.query(
-                uri,
-                projection,
-                selection,
-                selectionArgs,
-                "${Telephony.Sms.DATE} DESC"
-            )
 
-            val hits = mutableListOf<SearchHit>()
-            cursor?.use {
-                val idIdx = it.getColumnIndexOrThrow(Telephony.Sms._ID)
-                val threadIdIdx = it.getColumnIndexOrThrow(Telephony.Sms.THREAD_ID)
-                val addrIdx = it.getColumnIndexOrThrow(Telephony.Sms.ADDRESS)
-                val bodyIdx = it.getColumnIndexOrThrow(Telephony.Sms.BODY)
-                val dateIdx = it.getColumnIndexOrThrow(Telephony.Sms.DATE)
-                val readIdx = it.getColumnIndexOrThrow(Telephony.Sms.READ)
-                val typeIdx = it.getColumnIndexOrThrow(Telephony.Sms.TYPE)
-                val subIdIdx = it.getColumnIndex(Telephony.Sms.SUBSCRIPTION_ID)
+            val matchingContactAddresses = if (trimmedQuery.length >= 2) {
+                contactDetails.entries
+                    .asSequence()
+                    .filter { SearchTextUtils.containsNormalized(it.value.name, trimmedQuery) }
+                    .map { entry ->
+                        val digits = PhoneNumberKeys.digitsOnly(entry.key)
+                        if (digits.length >= 10) digits.takeLast(10) else entry.key
+                    }
+                    .filter { it.length >= 3 }
+                    .distinct()
+                    .take(MAX_CONTACT_ADDRESS_CLAUSES)
+                    .toList()
+            } else {
+                emptyList()
+            }
 
-                while (it.moveToNext() && hits.size < SEARCH_RESULT_LIMIT) {
-                    var threadId = it.getLong(threadIdIdx)
-                    val address = it.getString(addrIdx) ?: ""
-                    val body = it.getString(bodyIdx) ?: ""
-                    val subId = if (subIdIdx >= 0 && !it.isNull(subIdIdx)) {
-                        it.getInt(subIdIdx)
-                    } else {
-                        SubscriptionManager.INVALID_SUBSCRIPTION_ID
-                    }
-                    if (IncomingSmsPolicy.isGhostConversation(address, body)) {
-                        continue
-                    }
-                    if (threadId <= 0 && address.isNotBlank()) {
-                        threadId = Telephony.Threads.getOrCreateThreadId(context, address)
-                    }
-                    hits.add(
-                        SearchHit(
-                            messageId = it.getLong(idIdx),
-                            threadId = threadId,
-                            address = address,
-                            body = body,
-                            date = it.getLong(dateIdx),
-                            read = it.getInt(readIdx) == 1,
-                            type = it.getInt(typeIdx),
-                            subId = subId
-                        )
-                    )
+            val queryDigits = PhoneNumberKeys.digitsOnly(trimmedQuery)
+            val phoneSearchKeys = if (queryDigits.length >= 4 && trimmedQuery.none { it.isLetter() }) {
+                PhoneNumberKeys.keys(queryDigits).filter { it.length >= 4 }.take(6)
+            } else {
+                emptyList()
+            }
+
+            fun runQuery(useEscape: Boolean): Pair<MutableList<SearchHit>, Boolean> {
+                val (selection, selectionArgs) = buildGlobalSearchSelection(
+                    trimmedQuery = trimmedQuery,
+                    filter = filter,
+                    matchingContactAddresses = matchingContactAddresses,
+                    phoneSearchKeys = phoneSearchKeys,
+                    useEscape = useEscape
+                )
+                val queryUri = if (useEscape) uri else Telephony.Sms.CONTENT_URI
+                val cursor = contentResolver.query(
+                    queryUri,
+                    projection,
+                    selection,
+                    selectionArgs,
+                    "${Telephony.Sms.DATE} DESC, ${Telephony.Sms._ID} DESC"
+                )
+                val hits = mutableListOf<SearchHit>()
+                var scanned = 0
+                val rawHitCap = if (
+                    filter == SearchFilter.SPAM ||
+                    filter == SearchFilter.CONTACTS ||
+                    filter == SearchFilter.UNREAD
+                ) {
+                    scanLimit
+                } else {
+                    limit + 1
                 }
+                cursor?.use {
+                    val idIdx = it.getColumnIndexOrThrow(Telephony.Sms._ID)
+                    val threadIdIdx = it.getColumnIndexOrThrow(Telephony.Sms.THREAD_ID)
+                    val addrIdx = it.getColumnIndexOrThrow(Telephony.Sms.ADDRESS)
+                    val bodyIdx = it.getColumnIndexOrThrow(Telephony.Sms.BODY)
+                    val dateIdx = it.getColumnIndexOrThrow(Telephony.Sms.DATE)
+                    val readIdx = it.getColumnIndexOrThrow(Telephony.Sms.READ)
+                    val typeIdx = it.getColumnIndexOrThrow(Telephony.Sms.TYPE)
+                    val subIdIdx = it.getColumnIndex(Telephony.Sms.SUBSCRIPTION_ID)
+
+                    while (it.moveToNext() && hits.size < rawHitCap && scanned < scanLimit) {
+                        scanned++
+                        var threadId = it.getLong(threadIdIdx)
+                        val address = it.getString(addrIdx) ?: ""
+                        val body = it.getString(bodyIdx) ?: ""
+                        val read = it.getInt(readIdx) == 1
+                        val type = it.getInt(typeIdx)
+                        val subId = if (subIdIdx >= 0 && !it.isNull(subIdIdx)) {
+                            it.getInt(subIdIdx)
+                        } else {
+                            SubscriptionManager.INVALID_SUBSCRIPTION_ID
+                        }
+                        if (IncomingSmsPolicy.isGhostConversation(address, body)) continue
+
+                        // Fast pre-filters before allocating spam/contact checks
+                        when (filter) {
+                            SearchFilter.UNREAD -> if (read || type != Telephony.Sms.MESSAGE_TYPE_INBOX) continue
+                            SearchFilter.SENT -> if (type == Telephony.Sms.MESSAGE_TYPE_INBOX) continue
+                            SearchFilter.OTP -> if (OtpExtractor.extractOtp(body) == null) continue
+                            SearchFilter.LINKS -> if (LinkUtils.extractLinks(body).isEmpty()) continue
+                            else -> Unit
+                        }
+
+                        if (trimmedQuery.length >= 2) {
+                            val detail = PhoneNumberKeys.lookupValue(contactDetails, address)
+                            val contactName = detail?.name ?: PhoneNumberKeys.lookup(contactNames, address)
+                            val bodyMatch = SearchTextUtils.containsNormalized(body, trimmedQuery)
+                            val addrMatch = SearchTextUtils.containsNormalized(address, trimmedQuery) ||
+                                SearchTextUtils.containsNormalized(PhoneNumberKeys.canonical(address), trimmedQuery) ||
+                                (phoneSearchKeys.isNotEmpty() && PhoneNumberKeys.digitsOnly(address).let { addrDigits ->
+                                    phoneSearchKeys.any { key -> addrDigits.contains(key) }
+                                })
+                            val contactMatch = contactName != null &&
+                                SearchTextUtils.containsNormalized(contactName, trimmedQuery)
+                            if (!bodyMatch && !addrMatch && !contactMatch) continue
+                        }
+
+                        if (threadId <= 0 && address.isNotBlank()) {
+                            threadId = try {
+                                Telephony.Threads.getOrCreateThreadId(context, address)
+                            } catch (_: Exception) {
+                                0L
+                            }
+                        }
+                        hits.add(
+                            SearchHit(
+                                messageId = it.getLong(idIdx),
+                                threadId = threadId,
+                                address = address,
+                                body = body,
+                                date = it.getLong(dateIdx),
+                                read = read,
+                                type = type,
+                                subId = subId
+                            )
+                        )
+                    }
+                }
+                return hits to (scanned >= scanLimit)
+            }
+
+            val (hits, hitScanLimit) = try {
+                runQuery(useEscape = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Escaped LIKE search query failed, retrying without ESCAPE", e)
+                runQuery(useEscape = false)
             }
 
             val spamMetaMap = dbHelper.getSpamMetaMapForIds(hits.map { it.messageId })
@@ -1205,10 +1511,12 @@ class SmsRepository(
                 senderPrefs = cache.senderPreferences()
             }
 
+            val results = ArrayList<SearchMessageResult>(hits.size.coerceAtMost(limit))
             for (hit in hits) {
                 val detail = PhoneNumberKeys.lookupValue(contactDetails, hit.address)
                 val contactName = detail?.name ?: PhoneNumberKeys.lookup(contactNames, hit.address)
                 val isContact = !contactName.isNullOrBlank()
+                if (filter == SearchFilter.CONTACTS && !isContact) continue
 
                 val meta = spamMetaMap[hit.messageId]
                 val isSpam = if (meta != null) {
@@ -1244,6 +1552,9 @@ class SmsRepository(
                     false
                 }
 
+                if (filter == SearchFilter.SPAM && !isSpam) continue
+                if (filter == SearchFilter.UNREAD && isSpam) continue
+
                 results.add(
                     SearchMessageResult(
                         messageId = hit.messageId,
@@ -1260,16 +1571,253 @@ class SmsRepository(
                         contactLookupUri = detail?.lookupUri
                     )
                 )
+                if (results.size > limit) break
             }
 
             if (pendingSpamMarks.isNotEmpty()) {
                 dbHelper.saveMessagesFilterMeta(pendingSpamMarks)
             }
+
+            val isCapped = isSearchResultCapped(results.size, limit, hitScanLimit)
+            val trimmedResults = if (results.size > limit) results.take(limit) else results
+            MessageSearchResponse(trimmedResults, isCapped = isCapped)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Error searching all messages for query: $query", e)
+            MessageSearchResponse(emptyList(), isCapped = false)
+        }
+    }
+
+    private fun buildGlobalSearchSelection(
+        trimmedQuery: String,
+        filter: SearchFilter,
+        matchingContactAddresses: List<String>,
+        phoneSearchKeys: List<String>,
+        useEscape: Boolean
+    ): Pair<String?, Array<String>?> {
+        val clauses = mutableListOf<String>()
+        val args = mutableListOf<String>()
+
+        when (filter) {
+            SearchFilter.UNREAD -> clauses.add(
+                "${Telephony.Sms.READ} = 0 AND ${Telephony.Sms.TYPE} = ${Telephony.Sms.MESSAGE_TYPE_INBOX}"
+            )
+            SearchFilter.SENT -> clauses.add(
+                "${Telephony.Sms.TYPE} IN (${Telephony.Sms.MESSAGE_TYPE_SENT},${Telephony.Sms.MESSAGE_TYPE_OUTBOX},${Telephony.Sms.MESSAGE_TYPE_FAILED},${Telephony.Sms.MESSAGE_TYPE_QUEUED})"
+            )
+            SearchFilter.SPAM -> clauses.add("${Telephony.Sms.TYPE} = ${Telephony.Sms.MESSAGE_TYPE_INBOX}")
+            SearchFilter.LINKS -> if (trimmedQuery.isEmpty()) {
+                clauses.add(
+                    "(${Telephony.Sms.BODY} LIKE '%http%' OR ${Telephony.Sms.BODY} LIKE '%www.%' OR ${Telephony.Sms.BODY} LIKE '%.%')"
+                )
+            }
+            else -> Unit
         }
 
-        results
+        if (trimmedQuery.length >= 2) {
+            val escapeClause = if (useEscape) " ESCAPE '\\'" else ""
+            val variants = SearchTextUtils.buildLikeVariants(trimmedQuery)
+            val queryClauses = mutableListOf<String>()
+            for (variant in variants) {
+                val pattern = if (useEscape) {
+                    "%${SearchTextUtils.escapeLikePattern(variant)}%"
+                } else {
+                    "%$variant%"
+                }
+                queryClauses.add("${Telephony.Sms.BODY} LIKE ?$escapeClause")
+                args.add(pattern)
+                queryClauses.add("${Telephony.Sms.ADDRESS} LIKE ?$escapeClause")
+                args.add(pattern)
+            }
+            for (phoneKey in phoneSearchKeys) {
+                val pattern = if (useEscape) {
+                    "%${SearchTextUtils.escapeLikePattern(phoneKey)}%"
+                } else {
+                    "%$phoneKey%"
+                }
+                queryClauses.add("${Telephony.Sms.ADDRESS} LIKE ?$escapeClause")
+                args.add(pattern)
+            }
+            for (contactAddr in matchingContactAddresses) {
+                val pattern = if (useEscape) {
+                    "%${SearchTextUtils.escapeLikePattern(contactAddr)}%"
+                } else {
+                    "%$contactAddr%"
+                }
+                queryClauses.add("${Telephony.Sms.ADDRESS} LIKE ?$escapeClause")
+                args.add(pattern)
+            }
+            if (queryClauses.isNotEmpty()) {
+                clauses.add("(${queryClauses.joinToString(" OR ")})")
+            }
+        }
+
+        return if (clauses.isEmpty()) {
+            null to null
+        } else {
+            clauses.joinToString(" AND ") to args.toTypedArray()
+        }
+    }
+
+    /**
+     * Searches messages inside a single conversation thread (newest first).
+     * Supports 1+ character queries and Persian/Arabic/digit/ZWNJ normalization.
+     */
+    suspend fun searchMessagesInThread(
+        threadId: Long,
+        address: String,
+        query: String,
+        limit: Int = IN_THREAD_SEARCH_LIMIT
+    ): ThreadSearchResponse = withContext(Dispatchers.IO) {
+        val trimmedQuery = query.trim()
+        if (trimmedQuery.isEmpty()) {
+            return@withContext ThreadSearchResponse(emptyList(), isCapped = false)
+        }
+
+        val effectiveThreadId = if (threadId <= 0L && address.isNotBlank()) {
+            getOrCreateThreadId(address)
+        } else {
+            threadId
+        }
+        val (scopeSelection, scopeArgs) = buildThreadScopeSelection(effectiveThreadId, address)
+        if (scopeArgs.isEmpty()) {
+            return@withContext ThreadSearchResponse(emptyList(), isCapped = false)
+        }
+
+        val contentResolver = context.contentResolver
+        val projection = arrayOf(
+            Telephony.Sms._ID,
+            Telephony.Sms.ADDRESS,
+            Telephony.Sms.BODY,
+            Telephony.Sms.DATE,
+            Telephony.Sms.TYPE,
+            Telephony.Sms.READ,
+            Telephony.Sms.SUBSCRIPTION_ID
+        )
+
+        // If query contains non-ASCII chars or spaces/ZWNJ, scan the thread directly (capped) so
+        // Persian/Arabic Alef/ZWNJ/diacritic variations achieve 100% recall inside the chat.
+        val hasUnicodeOrSpacing = trimmedQuery.any { it.code > 127 || it.isWhitespace() }
+
+        fun queryThreadRows(useSqlLike: Boolean, useEscape: Boolean): Pair<MutableList<ThreadSearchHit>, Boolean> {
+            val selection: String
+            val selectionArgs: Array<String>
+            if (useSqlLike) {
+                val escapeClause = if (useEscape) " ESCAPE '\\'" else ""
+                val variants = SearchTextUtils.buildLikeVariants(trimmedQuery)
+                val likeClauses = variants.map { "${Telephony.Sms.BODY} LIKE ?$escapeClause" }
+                val likeArgs = variants.map { variant ->
+                    if (useEscape) "%${SearchTextUtils.escapeLikePattern(variant)}%" else "%$variant%"
+                }
+                selection = "$scopeSelection AND (${likeClauses.joinToString(" OR ")})"
+                selectionArgs = scopeArgs + likeArgs.toTypedArray()
+            } else {
+                selection = scopeSelection
+                selectionArgs = scopeArgs
+            }
+
+            val hits = mutableListOf<ThreadSearchHit>()
+            var scanned = 0
+            val maxScan = if (useSqlLike) limit * 4 else IN_THREAD_FULL_SCAN_CAP
+            val cursor = contentResolver.query(
+                Telephony.Sms.CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                "${Telephony.Sms.DATE} DESC, ${Telephony.Sms._ID} DESC"
+            )
+            cursor?.use {
+                val idIdx = it.getColumnIndexOrThrow(Telephony.Sms._ID)
+                val addrIdx = it.getColumnIndexOrThrow(Telephony.Sms.ADDRESS)
+                val bodyIdx = it.getColumnIndexOrThrow(Telephony.Sms.BODY)
+                val dateIdx = it.getColumnIndexOrThrow(Telephony.Sms.DATE)
+                val typeIdx = it.getColumnIndexOrThrow(Telephony.Sms.TYPE)
+                val readIdx = it.getColumnIndexOrThrow(Telephony.Sms.READ)
+                val subIdIdx = it.getColumnIndex(Telephony.Sms.SUBSCRIPTION_ID)
+
+                while (it.moveToNext() && hits.size <= limit && scanned < maxScan) {
+                    scanned++
+                    val addr = it.getString(addrIdx) ?: address
+                    val body = it.getString(bodyIdx) ?: ""
+                    if (IncomingSmsPolicy.isGhostConversation(addr, body)) continue
+                    if (!SearchTextUtils.containsNormalized(body, trimmedQuery)) continue
+                    val subId = if (subIdIdx >= 0 && !it.isNull(subIdIdx)) {
+                        it.getInt(subIdIdx)
+                    } else {
+                        SubscriptionManager.INVALID_SUBSCRIPTION_ID
+                    }
+                    hits.add(
+                        ThreadSearchHit(
+                            messageId = it.getLong(idIdx),
+                            date = it.getLong(dateIdx),
+                            body = body,
+                            type = it.getInt(typeIdx),
+                            read = it.getInt(readIdx) == 1,
+                            subId = subId,
+                            address = addr
+                        )
+                    )
+                }
+            }
+            return hits to (scanned >= maxScan)
+        }
+
+        try {
+            val (hits, hitScanLimit) = if (hasUnicodeOrSpacing) {
+                queryThreadRows(useSqlLike = false, useEscape = false)
+            } else {
+                try {
+                    queryThreadRows(useSqlLike = true, useEscape = true)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    queryThreadRows(useSqlLike = false, useEscape = false)
+                }
+            }
+
+            val isCapped = hits.size > limit || hitScanLimit
+            val trimmedHits = if (hits.size > limit) hits.take(limit) else hits
+            val spamMetaMap = dbHelper.getSpamMetaMapForIds(trimmedHits.map { it.messageId })
+            val isContact = !resolveContactName(address).isNullOrBlank()
+            val cache = FilterRulesCache.getInstance(dbHelper)
+            val preparedRules = cache.preparedRules()
+            val senderPref = cache.senderPreference(address)
+
+            val matches = trimmedHits.map { hit ->
+                val meta = spamMetaMap[hit.messageId]
+                val isSpam = if (meta != null) {
+                    if (userPreferences.noSpamForContacts && isContact) false else meta.action == FilterAction.SPAM
+                } else if (hit.type == Telephony.Sms.MESSAGE_TYPE_INBOX) {
+                    SmsFilterEngine.evaluateMessage(
+                        sender = hit.address,
+                        body = hit.body,
+                        prepared = preparedRules,
+                        senderPreference = senderPref,
+                        isContact = isContact,
+                        noSpamForContacts = userPreferences.noSpamForContacts
+                    ).action == FilterAction.SPAM
+                } else {
+                    false
+                }
+                ThreadSearchMatch(
+                    messageId = hit.messageId,
+                    date = hit.date,
+                    body = hit.body,
+                    type = hit.type,
+                    isSpam = isSpam,
+                    subId = hit.subId,
+                    read = hit.read
+                )
+            }
+
+            ThreadSearchResponse(matches = matches, isCapped = isCapped)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Error searching messages in thread $threadId", e)
+            ThreadSearchResponse(emptyList(), isCapped = false)
+        }
     }
 
     suspend fun searchContacts(query: String): List<ContactItem> = withContext(Dispatchers.IO) {
@@ -1494,6 +2042,10 @@ class SmsRepository(
 
         /** Maximum number of matching rows processed from search. */
         private const val SEARCH_RESULT_LIMIT = 250
+        private const val FILTER_BROWSE_SCAN_LIMIT = 800
+        private const val MAX_CONTACT_ADDRESS_CLAUSES = 25
+        private const val IN_THREAD_SEARCH_LIMIT = 300
+        private const val IN_THREAD_FULL_SCAN_CAP = 3000
 
         private val sendTokenCounter = AtomicLong(System.nanoTime())
 
@@ -1647,6 +2199,39 @@ private data class SearchHit(
     val read: Boolean,
     val type: Int,
     val subId: Int
+)
+
+data class MessageSearchResponse(
+    val results: List<SearchMessageResult>,
+    val isCapped: Boolean
+)
+
+internal fun isSearchResultCapped(
+    resultCount: Int,
+    limit: Int,
+    hitScanLimit: Boolean
+): Boolean = resultCount > limit || hitScanLimit
+
+data class ThreadSearchResponse(
+    val matches: List<ThreadSearchMatch>,
+    val isCapped: Boolean
+)
+
+data class ThreadMessageWindow(
+    val messages: List<SmsMessage>,
+    val hasMoreOlder: Boolean,
+    val hasMoreNewer: Boolean,
+    val isContinuousWithLatest: Boolean
+)
+
+private data class ThreadSearchHit(
+    val messageId: Long,
+    val date: Long,
+    val body: String,
+    val type: Int,
+    val read: Boolean,
+    val subId: Int,
+    val address: String
 )
 
 private const val LOOKUP_CACHE_TTL_MS = 60_000L

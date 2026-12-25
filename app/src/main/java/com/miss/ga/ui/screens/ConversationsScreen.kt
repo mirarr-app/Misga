@@ -64,10 +64,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
@@ -105,17 +102,18 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
 import com.miss.ga.ChatNav
 import com.miss.ga.R
 import com.miss.ga.data.model.ConversationThread
+import com.miss.ga.data.model.SearchFilter
 import com.miss.ga.data.model.SearchMessageResult
+import com.miss.ga.data.util.SearchTextUtils
 import androidx.compose.ui.semantics.Role
 import com.miss.ga.data.model.SenderTab
 import com.miss.ga.theme.PillShape
@@ -126,8 +124,12 @@ import com.miss.ga.ui.components.CreateTabDialog
 import com.miss.ga.ui.components.CustomizationSheet
 import com.miss.ga.ui.components.DefaultSmsBanner
 import com.miss.ga.ui.components.DeleteTabDialog
+import com.miss.ga.ui.components.GeneralSearchBar
 import com.miss.ga.ui.components.ManageTabSendersDialog
 import com.miss.ga.ui.components.RenameTabDialog
+import com.miss.ga.ui.components.SearchFilterChipsRow
+import com.miss.ga.ui.components.SearchScopeBanner
+import com.miss.ga.ui.components.SearchSuggestionsPanel
 import com.miss.ga.ui.components.SenderTabRow
 import com.miss.ga.ui.components.SimBadge
 import com.miss.ga.ui.components.SimFilterRow
@@ -138,7 +140,6 @@ import com.miss.ga.ui.util.senderDisplayName
 import com.miss.ga.ui.util.contentAware
 import com.miss.ga.ui.viewmodel.ConversationsViewModel
 import com.miss.ga.util.DefaultSmsAppHelper
-import java.util.Locale
 
 private val ListBottomFabPadding = 88.dp
 private val AvatarDividerInset = 78.dp
@@ -159,6 +160,7 @@ fun ConversationsScreen(
     val selectedThreadIds = viewModel.selectedThreadIds
     val isSelectionMode = viewModel.isSelectionMode
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
 
     val defaultSmsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -202,9 +204,18 @@ fun ConversationsScreen(
     var activeProfileDialogInfo by remember { mutableStateOf<ProfileDialogData?>(null) }
     var showCustomizationSheet by remember { mutableStateOf(false) }
     var threadPendingDelete by remember { mutableStateOf<ConversationThread?>(null) }
+    var expandMatchedConversations by remember(state.searchQuery, state.searchFilter) { mutableStateOf(false) }
 
-    BackHandler(enabled = isSelectionMode) {
-        viewModel.clearSelection()
+    val isSearchModeOpen = state.isSearchFocused || state.searchQuery.isNotEmpty() || state.searchFilter != SearchFilter.ALL
+    val isSearchFilteringActive = state.searchQuery.isNotBlank() || state.searchFilter != SearchFilter.ALL
+
+    BackHandler(enabled = isSelectionMode || isSearchModeOpen) {
+        if (isSelectionMode) {
+            viewModel.clearSelection()
+        } else {
+            focusManager.clearFocus()
+            viewModel.clearSearch()
+        }
     }
 
     val currentlyVisibleThreads = remember(state.filteredThreads, state.showContactsOnly) {
@@ -291,63 +302,59 @@ fun ConversationsScreen(
                 enter = fadeIn() + expandVertically(),
                 exit = fadeOut() + shrinkVertically()
             ) {
-                Surface(
-                    shape = PillShape,
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Search,
-                            contentDescription = "Search",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        OutlinedTextField(
-                            value = state.searchQuery,
-                            onValueChange = { viewModel.onSearchQueryChanged(it) },
-                            placeholder = {
-                                Text(
-                                    "Search conversations or numbers...",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.outline
-                                )
-                            },
-                            trailingIcon = {
-                                if (state.searchQuery.isNotEmpty()) {
-                                    IconButton(onClick = { viewModel.onSearchQueryChanged("") }) {
-                                        Icon(
-                                            Icons.Default.Close,
-                                            contentDescription = "Clear search",
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                            },
-                            singleLine = true,
-                            textStyle = LocalTextStyle.current.contentAware(),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = Color.Transparent,
-                                unfocusedContainerColor = Color.Transparent,
-                                focusedBorderColor = Color.Transparent,
-                                unfocusedBorderColor = Color.Transparent
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                }
+                GeneralSearchBar(
+                    query = state.searchQuery,
+                    isSearchActive = isSearchModeOpen,
+                    isSearching = state.isSearching,
+                    onQueryChange = { viewModel.onSearchQueryChanged(it) },
+                    onFocusChange = { viewModel.setSearchFocused(it) },
+                    onBackClick = { viewModel.clearSearch() },
+                    onClearClick = { viewModel.onSearchQueryChanged("") },
+                    onSubmit = { viewModel.submitSearchQuery() },
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                )
             }
 
             AnimatedVisibility(
-                visible = !isSelectionMode && state.showTabs,
+                visible = !isSelectionMode && isSearchModeOpen,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                SearchFilterChipsRow(
+                    selectedFilter = state.searchFilter,
+                    onSelectFilter = { filter ->
+                        if (state.searchQuery.isBlank()) focusManager.clearFocus()
+                        viewModel.setSearchFilter(filter)
+                    }
+                )
+            }
+
+            val activeTabForScope = if (state.showTabs) {
+                state.selectedTabId?.let { id -> state.tabs.find { it.id == id } }
+            } else null
+            val activeSimForScope = if (state.showSimFilter && hasMultipleSims) {
+                state.selectedSimFilterSubId?.let { subId -> state.availableSims.find { it.subscriptionId == subId } }
+            } else null
+            val scopeLabel = remember(activeTabForScope, activeSimForScope) {
+                buildList {
+                    activeTabForScope?.let { add(it.name) }
+                    activeSimForScope?.let { add("SIM ${it.slotNumber}") }
+                }.joinToString(" · ")
+            }
+
+            AnimatedVisibility(
+                visible = !isSelectionMode && isSearchFilteringActive && scopeLabel.isNotEmpty(),
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                SearchScopeBanner(
+                    scopeLabel = scopeLabel,
+                    onSearchAllClick = { viewModel.clearSearchScope() }
+                )
+            }
+
+            AnimatedVisibility(
+                visible = !isSelectionMode && !isSearchModeOpen && state.showTabs,
                 enter = fadeIn() + expandVertically(),
                 exit = fadeOut() + shrinkVertically()
             ) {
@@ -364,7 +371,7 @@ fun ConversationsScreen(
             }
 
             AnimatedVisibility(
-                visible = !isSelectionMode && hasMultipleSims && state.showSimFilter,
+                visible = !isSelectionMode && !isSearchModeOpen && hasMultipleSims && state.showSimFilter,
                 enter = fadeIn() + expandVertically(),
                 exit = fadeOut() + shrinkVertically()
             ) {
@@ -448,15 +455,10 @@ fun ConversationsScreen(
                 )
             }
 
-            val isSearchActive = state.searchQuery.isNotBlank()
             val displayedThreads = currentlyVisibleThreads
-            val displayedMessages = remember(state.matchingMessages, state.showContactsOnly) {
-                if (state.showContactsOnly) {
-                    state.matchingMessages.filter { !it.contactName.isNullOrBlank() }
-                } else {
-                    state.matchingMessages
-                }
-            }
+            val displayedMessages = state.matchingMessages
+            val showSuggestionsPanel = state.isSearchFocused && !isSearchFilteringActive && !isSelectionMode
+            val showMinCharsHint = state.searchQuery.trim().length == 1 && state.searchFilter == SearchFilter.ALL
 
             if (state.isLoading && state.threads.isEmpty()) {
                 Box(
@@ -465,7 +467,22 @@ fun ConversationsScreen(
                 ) {
                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                 }
-            } else if (isSearchActive) {
+            } else if (showSuggestionsPanel) {
+                SearchSuggestionsPanel(
+                    recentSearches = state.recentSearches,
+                    onRecentClick = { recent ->
+                        focusManager.clearFocus()
+                        viewModel.submitSearchQuery(recent)
+                    },
+                    onRemoveRecent = { recent -> viewModel.removeRecentSearch(recent) },
+                    onClearAllRecent = { viewModel.clearRecentSearches() },
+                    onQuickFilterClick = { filter ->
+                        focusManager.clearFocus()
+                        viewModel.setSearchFilter(filter)
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else if (isSearchFilteringActive) {
                 val hasResults = displayedThreads.isNotEmpty() || displayedMessages.isNotEmpty()
 
                 if (state.isSearching && !hasResults) {
@@ -491,7 +508,7 @@ fun ConversationsScreen(
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         imageVector = Icons.Default.Search,
-                                        contentDescription = "No messages",
+                                        contentDescription = stringResource(R.string.search_no_results_title),
                                         tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f),
                                         modifier = Modifier.size(40.dp)
                                     )
@@ -499,33 +516,82 @@ fun ConversationsScreen(
                             }
                             Spacer(modifier = Modifier.height(16.dp))
                             Text(
-                                text = if (state.showContactsOnly) "No contact messages match \"${state.searchQuery}\"" else "No messages match \"${state.searchQuery}\"",
+                                text = if (state.searchQuery.isNotBlank()) {
+                                    stringResource(R.string.search_no_results_query, state.searchQuery.trim())
+                                } else {
+                                    stringResource(R.string.search_no_results_title)
+                                },
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = if (state.showContactsOnly) "Try a different keyword or toggle off the contacts filter" else "Try searching for a different keyword or contact name",
+                                text = if (showMinCharsHint) {
+                                    stringResource(R.string.search_min_chars_hint)
+                                } else {
+                                    stringResource(R.string.search_no_results_hint)
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.outline
                             )
+                            if (state.searchFilter != SearchFilter.ALL || scopeLabel.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(14.dp))
+                                FilledTonalButton(
+                                    onClick = {
+                                        viewModel.setSearchFilter(SearchFilter.ALL)
+                                        if (scopeLabel.isNotEmpty()) viewModel.clearSearchScope()
+                                    },
+                                    shape = PillShape
+                                ) {
+                                    Text(
+                                        text = if (state.searchFilter != SearchFilter.ALL) {
+                                            stringResource(R.string.search_clear_filters)
+                                        } else {
+                                            stringResource(R.string.search_all_action)
+                                        },
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
                         }
                     }
                 } else {
+                    val collapsedLimit = 3
+                    val shouldCollapseThreads = displayedThreads.size > collapsedLimit &&
+                        displayedMessages.isNotEmpty() &&
+                        !expandMatchedConversations
+                    val threadsToShow = if (shouldCollapseThreads) {
+                        displayedThreads.take(collapsedLimit)
+                    } else {
+                        displayedThreads
+                    }
+
                     LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .alpha(if (state.isSearching) 0.65f else 1f),
                         contentPadding = PaddingValues(bottom = ListBottomFabPadding)
                     ) {
+                        if (showMinCharsHint) {
+                            item(key = "min_chars_hint") {
+                                Text(
+                                    text = stringResource(R.string.search_min_chars_hint),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.outline,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
                         if (displayedThreads.isNotEmpty()) {
                             item(key = "header_conversations") {
                                 SearchSectionHeader(
-                                    title = "CONVERSATIONS",
-                                    count = displayedThreads.size
+                                    title = stringResource(R.string.search_section_conversations),
+                                    countText = displayedThreads.size.toString()
                                 )
                             }
                             items(
-                                items = displayedThreads,
+                                items = threadsToShow,
                                 key = { "thread_${it.threadId}" },
                                 contentType = { "thread" }
                             ) { thread ->
@@ -535,12 +601,15 @@ fun ConversationsScreen(
                                     isSelectionMode = false,
                                     simSlotNumber = if (hasMultipleSims) simSlotMap[thread.subId] else null,
                                     onClick = {
+                                        focusManager.clearFocus()
+                                        viewModel.recordRecentSearch(state.searchQuery)
                                         openChat(
                                             ChatNav(
                                                 threadId = thread.threadId,
                                                 address = thread.address,
                                                 contactName = thread.contactName,
-                                                initialSubId = thread.subId
+                                                initialSubId = thread.subId,
+                                                initialSearchQuery = state.searchQuery.trim().takeIf { it.isNotEmpty() }
                                             )
                                         )
                                     },
@@ -563,13 +632,35 @@ fun ConversationsScreen(
                                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
                                 )
                             }
+                            if (displayedThreads.size > collapsedLimit && displayedMessages.isNotEmpty()) {
+                                item(key = "toggle_more_conversations") {
+                                    TextButton(
+                                        onClick = { expandMatchedConversations = !expandMatchedConversations },
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = if (expandMatchedConversations) {
+                                                stringResource(R.string.search_show_fewer_conversations)
+                                            } else {
+                                                stringResource(R.string.search_show_all_conversations, displayedThreads.size)
+                                            },
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
                         }
 
                         if (displayedMessages.isNotEmpty()) {
                             item(key = "header_messages") {
                                 SearchSectionHeader(
-                                    title = "MESSAGES",
-                                    count = displayedMessages.size
+                                    title = stringResource(R.string.search_section_messages),
+                                    countText = if (state.isSearchCapped) {
+                                        "${displayedMessages.size}+"
+                                    } else {
+                                        displayedMessages.size.toString()
+                                    }
                                 )
                             }
                             items(
@@ -582,13 +673,16 @@ fun ConversationsScreen(
                                     searchQuery = state.searchQuery,
                                     simSlotNumber = if (hasMultipleSims) simSlotMap[msg.subId] else null,
                                     onClick = {
+                                        focusManager.clearFocus()
+                                        viewModel.recordRecentSearch(state.searchQuery)
                                         openChat(
                                             ChatNav(
                                                 threadId = msg.threadId,
                                                 address = msg.address,
                                                 contactName = msg.contactName,
                                                 initialMessageId = msg.messageId,
-                                                initialSubId = msg.subId
+                                                initialSubId = msg.subId,
+                                                initialSearchQuery = state.searchQuery.trim().takeIf { it.isNotEmpty() }
                                             )
                                         )
                                     },
@@ -1544,7 +1638,7 @@ private fun ConversationItem(
         Spacer(modifier = Modifier.width(14.dp))
 
         Column(modifier = Modifier.weight(1f)) {
-            val isUnread = (thread.unreadCount > 0 || thread.isMarkedUnread) && !thread.isUnreadSpam
+            val isUnread = thread.isUnread
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1670,7 +1764,7 @@ private fun ConversationItem(
 @Composable
 private fun SearchSectionHeader(
     title: String,
-    count: Int
+    countText: String
 ) {
     Row(
         modifier = Modifier
@@ -1691,7 +1785,7 @@ private fun SearchSectionHeader(
             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
         ) {
             Text(
-                text = count.toString(),
+                text = countText,
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -1710,17 +1804,26 @@ private fun SearchMessageResultItem(
     onAvatarClick: (() -> Unit)? = null
 ) {
     val displayName = senderDisplayName(item.contactName, item.address)
-
+    val youPrefix = stringResource(R.string.search_you_prefix)
     val primaryColor = MaterialTheme.colorScheme.primary
-    val textColor = MaterialTheme.colorScheme.onSurfaceVariant
-    val annotatedSnippet = remember(item.body, searchQuery, primaryColor, textColor) {
-        buildAnnotatedSearchSnippet(item.body, searchQuery, primaryColor, textColor)
+    val snippetWindow = remember(item.body, searchQuery) {
+        SearchTextUtils.extractSnippetWindow(item.body, searchQuery, maxChars = 120, leadingContext = 36)
+    }
+    val annotatedSnippet = remember(snippetWindow, searchQuery, primaryColor) {
+        SearchTextUtils.buildHighlightedText(
+            text = snippetWindow,
+            query = searchQuery,
+            highlightColor = primaryColor,
+            highlightBackground = primaryColor.copy(alpha = 0.18f)
+        )
     }
     val dateText = remember(item.date) { SmsDateFormats.conversationList(item.date) }
+    val isUnread = item.isUnread
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .alpha(if (item.isSpam) 0.72f else 1f)
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -1754,7 +1857,7 @@ private fun SearchMessageResultItem(
                 Text(
                     text = displayName,
                     style = MaterialTheme.typography.titleMedium.contentAware(),
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = if (isUnread) FontWeight.ExtraBold else FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
@@ -1767,7 +1870,8 @@ private fun SearchMessageResultItem(
                     Text(
                         text = dateText,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.outline
+                        fontWeight = if (isUnread) FontWeight.Bold else FontWeight.Normal,
+                        color = if (isUnread) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
                     )
                 }
             }
@@ -1778,14 +1882,27 @@ private fun SearchMessageResultItem(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = annotatedSnippet,
-                    style = MaterialTheme.typography.bodyMedium.contentAware(),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    if (item.isSent) {
+                        Text(
+                            text = youPrefix,
+                            style = MaterialTheme.typography.bodyMedium.contentAware(),
+                            color = MaterialTheme.colorScheme.outline,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Text(
+                        text = annotatedSnippet,
+                        style = MaterialTheme.typography.bodyMedium.contentAware(),
+                        color = if (isUnread) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
 
                 if (item.isSpam) {
                     Spacer(modifier = Modifier.width(8.dp))
@@ -1795,7 +1912,7 @@ private fun SearchMessageResultItem(
                         border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
                     ) {
                         Text(
-                            text = "Spam",
+                            text = stringResource(R.string.search_filter_spam),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.outline,
                             fontWeight = FontWeight.Bold,
@@ -1803,50 +1920,18 @@ private fun SearchMessageResultItem(
                             fontSize = 10.sp
                         )
                     }
+                } else if (isUnread) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary)
+                    )
                 }
             }
         }
     }
-}
-
-private fun buildAnnotatedSearchSnippet(
-    body: String,
-    query: String,
-    primaryColor: Color,
-    textColor: Color
-): AnnotatedString {
-    if (query.isBlank()) return AnnotatedString(body)
-
-    val builder = AnnotatedString.Builder()
-    val lowerBody = body.lowercase(Locale.getDefault())
-    val lowerQuery = query.trim().lowercase(Locale.getDefault())
-
-    var currentIndex = 0
-    var matchIndex = lowerBody.indexOf(lowerQuery, currentIndex)
-
-    while (matchIndex != -1) {
-        if (matchIndex > currentIndex) {
-            builder.append(body.substring(currentIndex, matchIndex))
-        }
-        val endIndex = matchIndex + lowerQuery.length
-        builder.pushStyle(
-            SpanStyle(
-                color = primaryColor,
-                fontWeight = FontWeight.ExtraBold,
-                background = primaryColor.copy(alpha = 0.15f)
-            )
-        )
-        builder.append(body.substring(matchIndex, endIndex))
-        builder.pop()
-        currentIndex = endIndex
-        matchIndex = lowerBody.indexOf(lowerQuery, currentIndex)
-    }
-
-    if (currentIndex < body.length) {
-        builder.append(body.substring(currentIndex))
-    }
-
-    return builder.toAnnotatedString()
 }
 
 private data class ProfileDialogData(

@@ -13,6 +13,9 @@ interface UserPreferences {
     var noSpamForContacts: Boolean
     var undoSendEnabled: Boolean
     var undoSendDelaySeconds: Int
+    var recentSearches: List<String>
+        get() = emptyList()
+        set(_) {}
 }
 
 class AppPreferences(
@@ -83,6 +86,12 @@ class AppPreferences(
             prefs.edit().putBoolean(KEY_HAS_REQUESTED_STARTUP_PERMISSIONS, value).apply()
         }
 
+    override var recentSearches: List<String>
+        get() = SearchTextUtils.deserializeRecentSearches(prefs.getString(KEY_RECENT_SEARCHES, null))
+        set(value) {
+            prefs.edit().putString(KEY_RECENT_SEARCHES, SearchTextUtils.serializeRecentSearches(value)).apply()
+        }
+
     companion object {
         const val PREFS_NAME = "misga_preferences"
         const val KEY_SHOW_CONTACTS_ONLY = "show_contacts_only"
@@ -95,5 +104,6 @@ class AppPreferences(
         const val KEY_UNDO_SEND_ENABLED = "undo_send_enabled"
         const val KEY_UNDO_SEND_DELAY_SECONDS = "undo_send_delay_seconds"
         const val KEY_HAS_REQUESTED_STARTUP_PERMISSIONS = "has_requested_startup_permissions"
+        const val KEY_RECENT_SEARCHES = "recent_searches"
     }
 }

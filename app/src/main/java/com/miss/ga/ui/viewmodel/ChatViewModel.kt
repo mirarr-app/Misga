@@ -25,6 +25,7 @@ import com.miss.ga.data.model.SenderTab
 import com.miss.ga.data.model.SimInfo
 import com.miss.ga.data.model.SmsMessage
 import com.miss.ga.data.model.ScheduledMessage
+import com.miss.ga.data.model.ThreadSearchMatch
 import com.miss.ga.engine.NotificationHelper
 import com.miss.ga.engine.ScheduledSmsManager
 import com.miss.ga.data.repository.SendSmsResult
@@ -33,6 +34,7 @@ import com.miss.ga.data.util.AppPreferences
 import com.miss.ga.data.util.UserPreferences
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -67,6 +69,15 @@ data class ChatUiState(
     val error: String? = null,
     val hasMoreOlder: Boolean = true,
     val isLoadingOlder: Boolean = false,
+    val hasMoreNewer: Boolean = false,
+    val isLoadingMatchWindow: Boolean = false,
+    val isSearchActive: Boolean = false,
+    val searchQuery: String = "",
+    val isSearchingInThread: Boolean = false,
+    val searchMatches: List<ThreadSearchMatch> = emptyList(),
+    val activeSearchMatchIndex: Int = -1,
+    val isSearchCapped: Boolean = false,
+    val pendingScrollToMessageId: Long? = null,
     val availableTabs: List<SenderTab> = emptyList(),
     val senderTabIds: Set<Long> = emptySet(),
     val availableSims: List<SimInfo> = emptyList(),
@@ -86,6 +97,7 @@ class ChatViewModel(
     private val initialContactName: String?,
     private val initialMessageId: Long? = null,
     private val initialSubId: Int = SubscriptionManager.INVALID_SUBSCRIPTION_ID,
+    private val initialSearchQuery: String? = null,
     private val userPreferences: UserPreferences = AppPreferences(application)
 ) : AndroidViewModel(application) {
 
@@ -99,6 +111,8 @@ class ChatViewModel(
     private set
     private var messagesJob: Job? = null
     private var olderJob: Job? = null
+    private var inThreadSearchJob: Job? = null
+    private var jumpToMatchJob: Job? = null
     private var observerDebounceJob: Job? = null
     private var smsContentObserver: ContentObserver? = null
     private var dispatchJob: Job? = null
@@ -110,6 +124,12 @@ class ChatViewModel(
     private var unsavedDraft: String? = null
     @Volatile
     private var isScreenResumed = false
+    @Volatile
+    private var initialSearchPending: Boolean = !initialSearchQuery.isNullOrBlank() && initialMessageId == null
+    @Volatile
+    private var hasCommittedInitialLoad: Boolean = false
+    @Volatile
+    private var isJumpingToLatest: Boolean = false
 
     private val _uiState = MutableStateFlow(
         ChatUiState(
@@ -119,7 +139,9 @@ class ChatViewModel(
             showShamsiDate = userPreferences.showShamsiDate,
             enableDateTapShamsiToggle = userPreferences.enableDateTapShamsiToggle,
             undoSendEnabled = userPreferences.undoSendEnabled,
-            undoSendDelaySeconds = userPreferences.undoSendDelaySeconds
+            undoSendDelaySeconds = userPreferences.undoSendDelaySeconds,
+            isSearchActive = !initialSearchQuery.isNullOrBlank(),
+            searchQuery = initialSearchQuery.orEmpty()
         )
     )
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
@@ -130,6 +152,14 @@ class ChatViewModel(
         loadMessages()
         loadSenderSettings()
         loadTabs()
+        if (!initialSearchQuery.isNullOrBlank()) {
+            triggerInThreadSearch(
+                query = initialSearchQuery.trim(),
+                debounceMs = 0L,
+                preferredMessageId = initialMessageId,
+                autoScroll = initialMessageId == null
+            )
+        }
         viewModelScope.launch {
             dbHelper.rulesChanged.drop(1).collect {
                 loadSenderSettings()
@@ -165,9 +195,26 @@ class ChatViewModel(
         }
     }
 
-    fun loadMessages(markAsRead: Boolean = isScreenResumed) {
+    fun loadMessages(markAsRead: Boolean = isScreenResumed, forceLatest: Boolean = false) {
+        if (!shouldCancelExistingMessagesLoad(
+                forceLatest = forceLatest,
+                isJumpingToLatest = isJumpingToLatest,
+                isExistingActive = messagesJob?.isActive == true
+            )
+        ) {
+            return
+        }
         messagesJob?.cancel()
-        messagesJob = viewModelScope.launch {
+        if (forceLatest) {
+            jumpToMatchJob?.cancel()
+            jumpToMatchJob = null
+            olderJob?.cancel()
+            olderJob = null
+            initialSearchPending = false
+            isJumpingToLatest = true
+        }
+        lateinit var launchedJob: Job
+        launchedJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             var currentThreadId = _uiState.value.threadId
             if (currentThreadId <= 0L && initialAddress.isNotBlank()) {
                 val resolvedId = repository.getOrCreateThreadId(initialAddress)
@@ -179,9 +226,33 @@ class ChatViewModel(
             if (markAsRead && currentThreadId > 0L) {
                 repository.markThreadRead(currentThreadId, initialAddress)
             }
-            val hadMessages = _uiState.value.messages.isNotEmpty()
+            // Don't overwrite a detached history window or active match jump while viewing an old search match
+            val preFetchState = _uiState.value
+            if (shouldYieldToMatchWindow(
+                    forceLatest = forceLatest,
+                    isJumpToMatchActive = jumpToMatchJob?.isActive == true,
+                    hasMoreNewer = preFetchState.hasMoreNewer,
+                    hasMessages = preFetchState.messages.isNotEmpty()
+                )
+            ) {
+                return@launch
+            }
+            val wasDetachedWindow = preFetchState.hasMoreNewer && preFetchState.messages.isNotEmpty()
+            val hadMessages = !forceLatest && preFetchState.messages.isNotEmpty() && !preFetchState.isLoading
             if (!hadMessages) {
-                _uiState.value = _uiState.value.copy(isLoading = true)
+                olderJob?.cancel()
+                olderJob = null
+                if (forceLatest && wasDetachedWindow) {
+                    _uiState.value = _uiState.value.copy(
+                        isLoadingMatchWindow = true,
+                        isLoadingOlder = false
+                    )
+                } else {
+                    _uiState.value = _uiState.value.copy(
+                        isLoading = true,
+                        isLoadingOlder = false
+                    )
+                }
             }
             try {
                 val page = repository.getMessagesForThread(
@@ -190,22 +261,137 @@ class ChatViewModel(
                     beforeDate = null,
                     limit = MESSAGE_PAGE_SIZE
                 )
+                // Re-check after suspension in case an in-thread search jump loaded or started loading a window
+                val postFetchState = _uiState.value
+                if (shouldYieldToMatchWindow(
+                        forceLatest = forceLatest,
+                        isJumpToMatchActive = jumpToMatchJob?.isActive == true,
+                        hasMoreNewer = postFetchState.hasMoreNewer,
+                        hasMessages = postFetchState.messages.isNotEmpty()
+                    )
+                ) {
+                    if (!hadMessages && postFetchState.isLoading && jumpToMatchJob?.isActive != true) {
+                        _uiState.value = postFetchState.copy(isLoading = false)
+                        updateResolvedSim(messages = _uiState.value.messages)
+                    }
+                    return@launch
+                }
                 if (!hadMessages) {
-                    _uiState.value = _uiState.value.copy(
+                    // Also avoid overwriting a contiguous match window populated while suspended
+                    val currentBeforeCommit = _uiState.value
+                    if (!forceLatest && currentBeforeCommit.messages.isNotEmpty()) {
+                        val keepLoading = shouldKeepInitialLoading(
+                            forceLatest = forceLatest,
+                            initialMessageId = initialMessageId,
+                            initialSearchPending = initialSearchPending,
+                            isJumpToMatchActive = jumpToMatchJob?.isActive == true
+                        )
+                        if (!keepLoading && currentBeforeCommit.isLoading) {
+                            _uiState.value = currentBeforeCommit.copy(isLoading = false)
+                            updateResolvedSim(messages = _uiState.value.messages)
+                        }
+                        return@launch
+                    }
+
+                    if (initialMessageId != null && !forceLatest && page.none { it.id == initialMessageId }) {
+                        val window = repository.getMessagesForThreadAround(
+                            threadId = currentThreadId,
+                            address = initialAddress,
+                            targetMessageId = initialMessageId,
+                            targetDate = null,
+                            existingOldestDate = page.firstOrNull()?.date,
+                            maxContiguousNewer = MAX_CONTIGUOUS_JUMP_GAP,
+                            contextCount = TARGET_CONTEXT_COUNT
+                        )
+                        val afterWindowState = _uiState.value
+                        if (shouldYieldToMatchWindow(
+                                forceLatest = forceLatest,
+                                isJumpToMatchActive = jumpToMatchJob?.isActive == true,
+                                hasMoreNewer = afterWindowState.hasMoreNewer,
+                                hasMessages = afterWindowState.messages.isNotEmpty()
+                            )
+                        ) {
+                            if (afterWindowState.isLoading && jumpToMatchJob?.isActive != true) {
+                                _uiState.value = afterWindowState.copy(isLoading = false)
+                                updateResolvedSim(messages = _uiState.value.messages)
+                            }
+                            return@launch
+                        }
+                        if (afterWindowState.messages.isNotEmpty()) {
+                            if (afterWindowState.isLoading && jumpToMatchJob?.isActive != true) {
+                                _uiState.value = afterWindowState.copy(isLoading = false)
+                                updateResolvedSim(messages = _uiState.value.messages)
+                            }
+                            return@launch
+                        }
+                        if (window.messages.isNotEmpty()) {
+                            hasCommittedInitialLoad = true
+                            if (window.isContinuousWithLatest && page.isNotEmpty()) {
+                                val byId = LinkedHashMap<Long, SmsMessage>(window.messages.size + page.size)
+                                for (msg in window.messages) byId[msg.id] = msg
+                                for (msg in page) byId.putIfAbsent(msg.id, msg)
+                                val merged = byId.values.sortedWith(compareBy<SmsMessage> { it.date }.thenBy { it.id })
+                                _uiState.value = afterWindowState.copy(
+                                    isLoading = false,
+                                    isLoadingOlder = false,
+                                    isLoadingMatchWindow = false,
+                                    messages = merged,
+                                    hasMoreOlder = window.hasMoreOlder,
+                                    hasMoreNewer = false,
+                                    pendingScrollToMessageId = initialMessageId,
+                                    error = null
+                                )
+                            } else {
+                                _uiState.value = afterWindowState.copy(
+                                    isLoading = false,
+                                    isLoadingOlder = false,
+                                    isLoadingMatchWindow = false,
+                                    messages = window.messages,
+                                    hasMoreOlder = window.hasMoreOlder,
+                                    hasMoreNewer = window.hasMoreNewer,
+                                    pendingScrollToMessageId = initialMessageId,
+                                    error = null
+                                )
+                            }
+                            updateResolvedSim(messages = _uiState.value.messages)
+                            return@launch
+                        }
+                    }
+
+                    val current = _uiState.value
+                    val keepInitialLoading = shouldKeepInitialLoading(
+                        forceLatest = forceLatest,
+                        initialMessageId = initialMessageId,
+                        initialSearchPending = initialSearchPending,
+                        isJumpToMatchActive = jumpToMatchJob?.isActive == true
+                    )
+                    val pendingId = when {
+                        forceLatest && wasDetachedWindow -> page.lastOrNull()?.id
+                        !forceLatest && initialMessageId != null && page.any { it.id == initialMessageId } -> initialMessageId
+                        else -> current.pendingScrollToMessageId
+                    }
+                    hasCommittedInitialLoad = true
+                    _uiState.value = current.copy(
+                        isLoading = keepInitialLoading,
+                        isLoadingOlder = false,
                         messages = page,
                         hasMoreOlder = page.size == MESSAGE_PAGE_SIZE,
+                        hasMoreNewer = false,
+                        isLoadingMatchWindow = if (jumpToMatchJob?.isActive == true) current.isLoadingMatchWindow else false,
+                        pendingScrollToMessageId = pendingId,
                         error = null
                     )
-                    if (initialMessageId != null) {
-                        loadUntilMessageVisible(initialMessageId)
+                    if (!keepInitialLoading) {
+                        updateResolvedSim(messages = _uiState.value.messages)
                     }
-                    _uiState.value = _uiState.value.copy(isLoading = false)
-                    updateResolvedSim(messages = _uiState.value.messages)
                 } else {
-                    val merged = mergeLatestPage(_uiState.value.messages, page)
-                    _uiState.value = _uiState.value.copy(
+                    val current = _uiState.value
+                    val merged = mergeLatestPage(current.messages, page)
+                    hasCommittedInitialLoad = true
+                    _uiState.value = current.copy(
                         isLoading = false,
                         messages = merged,
+                        hasMoreNewer = false,
                         error = null
                     )
                     updateResolvedSim(messages = merged)
@@ -213,19 +399,34 @@ class ChatViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _uiState.value = _uiState.value.copy(
-                    isLoading = false,
+                val current = _uiState.value
+                val keepMatchWindowLoading = jumpToMatchJob?.isActive == true
+                _uiState.value = current.copy(
+                    isLoading = if (keepMatchWindowLoading) current.isLoading else false,
+                    isLoadingMatchWindow = if (keepMatchWindowLoading) current.isLoadingMatchWindow else false,
                     error = e.message ?: "Failed to load chat messages"
                 )
+            } finally {
+                if (messagesJob === launchedJob) {
+                    isJumpingToLatest = false
+                    val current = _uiState.value
+                    if (current.isLoadingMatchWindow && jumpToMatchJob?.isActive != true) {
+                        _uiState.value = current.copy(isLoadingMatchWindow = false)
+                    }
+                }
             }
         }
+        messagesJob = launchedJob
+        launchedJob.start()
     }
 
     fun loadOlderMessages() {
         val state = _uiState.value
-        if (!state.hasMoreOlder || state.isLoadingOlder || state.isLoading) return
-        if (olderJob?.isActive == true) return
-        olderJob = viewModelScope.launch {
+        if (!state.hasMoreOlder || state.isLoadingOlder || state.isLoading || state.isLoadingMatchWindow) return
+        if (olderJob?.isActive == true || jumpToMatchJob?.isActive == true) return
+        val startFirstId = state.messages.firstOrNull()?.id
+        lateinit var launchedJob: Job
+        launchedJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             _uiState.value = _uiState.value.copy(isLoadingOlder = true)
             try {
                 val beforeDate = _uiState.value.messages.firstOrNull()?.date
@@ -244,6 +445,9 @@ class ChatViewModel(
                     limit = MESSAGE_PAGE_SIZE
                 )
                 val current = _uiState.value.messages
+                if (current.isEmpty() || current.firstOrNull()?.id != startFirstId) {
+                    return@launch
+                }
                 val existingIds = current.mapTo(HashSet()) { it.id }
                 val older = page.filter { it.id !in existingIds }
                 _uiState.value = _uiState.value.copy(
@@ -251,36 +455,375 @@ class ChatViewModel(
                     messages = older + current,
                     hasMoreOlder = page.size == MESSAGE_PAGE_SIZE && older.isNotEmpty()
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
-                _uiState.value = _uiState.value.copy(isLoadingOlder = false)
+                // Handled in finally
+            } finally {
+                if (olderJob === launchedJob) {
+                    _uiState.value = _uiState.value.copy(isLoadingOlder = false)
+                }
             }
+        }
+        olderJob = launchedJob
+        launchedJob.start()
+    }
+
+    private suspend fun loadUntilMessageVisible(
+        messageId: Long,
+        targetDate: Long? = null
+    ) {
+        val state = _uiState.value
+        if (state.messages.any { it.id == messageId }) {
+            _uiState.value = state.copy(pendingScrollToMessageId = messageId)
+            return
+        }
+        val currentThreadId = state.threadId.takeIf { it > 0L } ?: initialThreadId
+        val existingOldestDate = if (state.hasMoreNewer) null else state.messages.firstOrNull()?.date
+        val window = repository.getMessagesForThreadAround(
+            threadId = currentThreadId,
+            address = initialAddress,
+            targetMessageId = messageId,
+            targetDate = targetDate,
+            existingOldestDate = existingOldestDate,
+            maxContiguousNewer = MAX_CONTIGUOUS_JUMP_GAP,
+            contextCount = TARGET_CONTEXT_COUNT
+        )
+        if (window.messages.isEmpty()) return
+
+        val latestState = _uiState.value
+        hasCommittedInitialLoad = true
+        if (window.isContinuousWithLatest && !latestState.hasMoreNewer && latestState.messages.isNotEmpty()) {
+            val byId = LinkedHashMap<Long, SmsMessage>(window.messages.size + latestState.messages.size)
+            for (msg in window.messages) byId[msg.id] = msg
+            for (msg in latestState.messages) byId.putIfAbsent(msg.id, msg)
+            val merged = byId.values.sortedWith(compareBy<SmsMessage> { it.date }.thenBy { it.id })
+            _uiState.value = latestState.copy(
+                messages = merged,
+                hasMoreOlder = window.hasMoreOlder,
+                pendingScrollToMessageId = messageId
+            )
+        } else {
+            _uiState.value = latestState.copy(
+                messages = window.messages,
+                hasMoreOlder = window.hasMoreOlder,
+                hasMoreNewer = window.hasMoreNewer,
+                pendingScrollToMessageId = messageId
+            )
         }
     }
 
-    private suspend fun loadUntilMessageVisible(messageId: Long) {
-        var pagesLoaded = 0
-        while (pagesLoaded < MAX_TARGET_PAGES) {
-            val state = _uiState.value
-            if (state.messages.any { it.id == messageId }) return
-            if (!state.hasMoreOlder) return
-            val beforeDate = state.messages.firstOrNull()?.date ?: return
-            val currentThreadId = _uiState.value.threadId.takeIf { it > 0L } ?: initialThreadId
-            val page = repository.getMessagesForThread(
-                threadId = currentThreadId,
-                address = initialAddress,
-                beforeDate = beforeDate,
-                limit = MESSAGE_PAGE_SIZE
-            )
-            val current = _uiState.value.messages
-            val existingIds = current.mapTo(HashSet()) { it.id }
-            val older = page.filter { it.id !in existingIds }
-            _uiState.value = _uiState.value.copy(
-                messages = older + current,
-                hasMoreOlder = page.size == MESSAGE_PAGE_SIZE && older.isNotEmpty()
-            )
-            pagesLoaded++
-            if (older.isEmpty()) return
+    fun openSearch(initialQuery: String = "") {
+        val query = initialQuery
+        _uiState.value = _uiState.value.copy(
+            isSearchActive = true,
+            searchQuery = query
+        )
+        if (query.trim().isNotEmpty()) {
+            triggerInThreadSearch(query = query.trim(), debounceMs = 0L, preferredMessageId = null, autoScroll = true)
         }
+    }
+
+    fun closeSearch() {
+        inThreadSearchJob?.cancel()
+        inThreadSearchJob = null
+        jumpToMatchJob?.cancel()
+        jumpToMatchJob = null
+        initialSearchPending = false
+        val current = _uiState.value
+        val clearInitialLoading = shouldClearInitialLoading(
+            isLoading = current.isLoading,
+            hasMessages = current.messages.isNotEmpty(),
+            hasCommittedInitialLoad = hasCommittedInitialLoad,
+            isJumpToMatchActive = false
+        )
+        _uiState.value = current.copy(
+            isSearchActive = false,
+            searchQuery = "",
+            isSearchingInThread = false,
+            searchMatches = emptyList(),
+            activeSearchMatchIndex = -1,
+            isSearchCapped = false,
+            isLoadingMatchWindow = false,
+            isLoading = if (clearInitialLoading) false else current.isLoading,
+            pendingScrollToMessageId = null
+        )
+        if (clearInitialLoading) {
+            updateResolvedSim(messages = _uiState.value.messages)
+        } else if (current.isLoading && current.messages.isEmpty() && messagesJob?.isActive != true) {
+            loadMessages()
+        }
+    }
+
+    fun onSearchQueryChanged(query: String) {
+        val trimmed = query.trim()
+        initialSearchPending = false
+        val current = _uiState.value
+        if (trimmed.isEmpty()) {
+            inThreadSearchJob?.cancel()
+            inThreadSearchJob = null
+            jumpToMatchJob?.cancel()
+            jumpToMatchJob = null
+            val clearInitialLoading = shouldClearInitialLoading(
+                isLoading = current.isLoading,
+                hasMessages = current.messages.isNotEmpty(),
+                hasCommittedInitialLoad = hasCommittedInitialLoad,
+                isJumpToMatchActive = false
+            )
+            _uiState.value = current.copy(
+                searchQuery = query,
+                isSearchingInThread = false,
+                searchMatches = emptyList(),
+                activeSearchMatchIndex = -1,
+                isSearchCapped = false,
+                isLoadingMatchWindow = false,
+                isLoading = if (clearInitialLoading) false else current.isLoading,
+                pendingScrollToMessageId = null
+            )
+            if (clearInitialLoading) {
+                updateResolvedSim(messages = _uiState.value.messages)
+            } else if (current.isLoading && current.messages.isEmpty() && messagesJob?.isActive != true) {
+                loadMessages()
+            }
+            return
+        }
+        _uiState.value = current.copy(searchQuery = query)
+        triggerInThreadSearch(query = trimmed, debounceMs = IN_THREAD_SEARCH_DEBOUNCE_MS, preferredMessageId = null, autoScroll = true)
+    }
+
+    fun submitSearch() {
+        val state = _uiState.value
+        val trimmed = state.searchQuery.trim()
+        if (trimmed.isEmpty()) return
+        initialSearchPending = false
+        if (state.isSearchingInThread || inThreadSearchJob?.isActive == true) {
+            triggerInThreadSearch(query = trimmed, debounceMs = 0L, preferredMessageId = null, autoScroll = true)
+        } else if (state.searchMatches.isNotEmpty() && state.activeSearchMatchIndex in state.searchMatches.indices) {
+            jumpToSearchMatch(state.activeSearchMatchIndex)
+        } else {
+            triggerInThreadSearch(query = trimmed, debounceMs = 0L, preferredMessageId = null, autoScroll = true)
+        }
+    }
+
+    private fun triggerInThreadSearch(
+        query: String,
+        debounceMs: Long,
+        preferredMessageId: Long?,
+        autoScroll: Boolean
+    ) {
+        inThreadSearchJob?.cancel()
+        inThreadSearchJob = null
+        jumpToMatchJob?.cancel()
+        jumpToMatchJob = null
+        _uiState.value = _uiState.value.copy(
+            isSearchingInThread = true,
+            isLoadingMatchWindow = false
+        )
+        lateinit var launchedJob: Job
+        launchedJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                if (debounceMs > 0L) delay(debounceMs)
+                val currentThreadId = _uiState.value.threadId.takeIf { it > 0L } ?: initialThreadId
+                val response = repository.searchMessagesInThread(
+                    threadId = currentThreadId,
+                    address = initialAddress,
+                    query = query
+                )
+                if (inThreadSearchJob !== launchedJob) return@launch
+                initialSearchPending = false
+                val latest = _uiState.value
+                if (!latest.isSearchActive || latest.searchQuery.trim() != query) {
+                    return@launch
+                }
+                val nextIndex = if (response.matches.isEmpty()) {
+                    -1
+                } else if (preferredMessageId != null) {
+                    response.matches.indexOfFirst { it.messageId == preferredMessageId }.takeIf { it >= 0 } ?: 0
+                } else {
+                    0
+                }
+                _uiState.value = latest.copy(
+                    isSearchingInThread = false,
+                    searchMatches = response.matches,
+                    activeSearchMatchIndex = nextIndex,
+                    isSearchCapped = response.isCapped
+                )
+                if (autoScroll && nextIndex in response.matches.indices) {
+                    ensureMatchVisible(response.matches[nextIndex])
+                }
+            } finally {
+                if (inThreadSearchJob === launchedJob) {
+                    inThreadSearchJob = null
+                    initialSearchPending = false
+                    val current = _uiState.value
+                    val isJumpActive = jumpToMatchJob?.isActive == true
+                    val clearInitialLoading = shouldClearInitialLoading(
+                        isLoading = current.isLoading,
+                        hasMessages = current.messages.isNotEmpty(),
+                        hasCommittedInitialLoad = hasCommittedInitialLoad,
+                        isJumpToMatchActive = isJumpActive
+                    )
+                    if (current.isSearchingInThread || clearInitialLoading) {
+                        _uiState.value = current.copy(
+                            isSearchingInThread = false,
+                            isLoading = if (clearInitialLoading) false else current.isLoading
+                        )
+                        if (clearInitialLoading) {
+                            updateResolvedSim(messages = _uiState.value.messages)
+                        }
+                    }
+                    if (current.isLoading && !clearInitialLoading && !isJumpActive &&
+                        current.messages.isEmpty() && messagesJob?.isActive != true
+                    ) {
+                        loadMessages()
+                    }
+                }
+            }
+        }
+        inThreadSearchJob = launchedJob
+        launchedJob.start()
+    }
+
+    fun goToNextOlderMatch() {
+        val state = _uiState.value
+        val next = state.activeSearchMatchIndex + 1
+        if (next in state.searchMatches.indices) {
+            jumpToSearchMatch(next)
+        }
+    }
+
+    fun goToNextNewerMatch() {
+        val state = _uiState.value
+        val prev = state.activeSearchMatchIndex - 1
+        if (prev in state.searchMatches.indices) {
+            jumpToSearchMatch(prev)
+        }
+    }
+
+    fun jumpToSearchMatch(index: Int) {
+        val state = _uiState.value
+        val match = state.searchMatches.getOrNull(index) ?: return
+        initialSearchPending = false
+        _uiState.value = state.copy(activeSearchMatchIndex = index)
+        ensureMatchVisible(match)
+    }
+
+    private fun ensureMatchVisible(match: ThreadSearchMatch) {
+        jumpToMatchJob?.cancel()
+        jumpToMatchJob = null
+        if (isJumpingToLatest) {
+            messagesJob?.cancel()
+            messagesJob = null
+            isJumpingToLatest = false
+        }
+        val state = _uiState.value
+        if (state.messages.any { it.id == match.messageId }) {
+            _uiState.value = state.copy(
+                isLoadingMatchWindow = false,
+                pendingScrollToMessageId = match.messageId
+            )
+            return
+        }
+        olderJob?.cancel()
+        olderJob = null
+        lateinit var launchedJob: Job
+        launchedJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            _uiState.value = _uiState.value.copy(
+                isLoadingMatchWindow = true,
+                isLoadingOlder = false
+            )
+            try {
+                loadUntilMessageVisible(match.messageId, match.date)
+            } finally {
+                if (jumpToMatchJob === launchedJob) {
+                    jumpToMatchJob = null
+                    val current = _uiState.value
+                    val clearInitialLoading = shouldClearInitialLoading(
+                        isLoading = current.isLoading,
+                        hasMessages = current.messages.isNotEmpty(),
+                        hasCommittedInitialLoad = hasCommittedInitialLoad,
+                        isJumpToMatchActive = false
+                    )
+                    _uiState.value = current.copy(
+                        isLoadingMatchWindow = false,
+                        isLoading = if (clearInitialLoading) false else current.isLoading
+                    )
+                    if (clearInitialLoading) {
+                        updateResolvedSim(messages = _uiState.value.messages)
+                    } else if (current.isLoading && current.messages.isEmpty() && messagesJob?.isActive != true) {
+                        loadMessages()
+                    }
+                }
+            }
+        }
+        jumpToMatchJob = launchedJob
+        launchedJob.start()
+    }
+
+    fun consumePendingScroll() {
+        if (_uiState.value.pendingScrollToMessageId != null) {
+            _uiState.value = _uiState.value.copy(pendingScrollToMessageId = null)
+        }
+    }
+
+    fun jumpToLatest() {
+        jumpToMatchJob?.cancel()
+        jumpToMatchJob = null
+        olderJob?.cancel()
+        olderJob = null
+        messagesJob?.cancel()
+        initialSearchPending = false
+        isJumpingToLatest = true
+        _uiState.value = _uiState.value.copy(
+            isLoadingMatchWindow = true,
+            isLoadingOlder = false
+        )
+        lateinit var launchedJob: Job
+        launchedJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val currentThreadId = _uiState.value.threadId.takeIf { it > 0L } ?: initialThreadId
+                val page = repository.getMessagesForThread(
+                    threadId = currentThreadId,
+                    address = initialAddress,
+                    beforeDate = null,
+                    limit = MESSAGE_PAGE_SIZE
+                )
+                if (jumpToMatchJob?.isActive == true) {
+                    return@launch
+                }
+                hasCommittedInitialLoad = true
+                _uiState.value = _uiState.value.copy(
+                    messages = page,
+                    hasMoreOlder = page.size == MESSAGE_PAGE_SIZE,
+                    hasMoreNewer = false,
+                    isLoading = false,
+                    isLoadingMatchWindow = false,
+                    isLoadingOlder = false,
+                    pendingScrollToMessageId = page.lastOrNull()?.id
+                )
+                updateResolvedSim(messages = page)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (messagesJob === launchedJob) {
+                    _uiState.value = _uiState.value.copy(
+                        isLoading = false,
+                        isLoadingMatchWindow = false,
+                        error = e.message ?: "Failed to load latest messages"
+                    )
+                }
+            } finally {
+                if (messagesJob === launchedJob) {
+                    isJumpingToLatest = false
+                    val current = _uiState.value
+                    if (current.isLoadingMatchWindow && jumpToMatchJob?.isActive != true) {
+                        _uiState.value = current.copy(isLoadingMatchWindow = false)
+                    }
+                }
+            }
+        }
+        messagesJob = launchedJob
+        launchedJob.start()
     }
 
     private fun mergeLatestPage(
@@ -526,7 +1069,7 @@ class ChatViewModel(
             if (result.sent) {
                 userSelectedSubId = null
                 clearDraft()
-                loadMessages()
+                loadMessages(forceLatest = true)
             }
             onComplete(result)
         }
@@ -820,9 +1363,58 @@ class ChatViewModel(
 
     companion object {
         private const val MESSAGE_PAGE_SIZE = 100
-        private const val MAX_TARGET_PAGES = 20
+        private const val MAX_CONTIGUOUS_JUMP_GAP = 1500
+        private const val TARGET_CONTEXT_COUNT = 50
+        private const val IN_THREAD_SEARCH_DEBOUNCE_MS = 150L
         private const val SMS_OBSERVER_DEBOUNCE_MS = 400L
         private const val DRAFT_SAVE_DEBOUNCE_MS = 600L
+
+        internal fun shouldYieldToMatchWindow(
+            forceLatest: Boolean,
+            isJumpToMatchActive: Boolean,
+            hasMoreNewer: Boolean,
+            hasMessages: Boolean
+        ): Boolean {
+            if (forceLatest) return false
+            if (isJumpToMatchActive) return true
+            return hasMoreNewer && hasMessages
+        }
+
+        internal fun shouldCancelExistingMessagesLoad(
+            forceLatest: Boolean,
+            isJumpingToLatest: Boolean,
+            isExistingActive: Boolean
+        ): Boolean {
+            if (forceLatest) return true
+            return !(isJumpingToLatest && isExistingActive)
+        }
+
+        internal fun shouldClearInitialLoading(
+            isLoading: Boolean,
+            hasMessages: Boolean,
+            hasCommittedInitialLoad: Boolean,
+            isJumpToMatchActive: Boolean
+        ): Boolean {
+            if (!isLoading || isJumpToMatchActive) return false
+            return hasMessages || hasCommittedInitialLoad
+        }
+
+        internal fun shouldKeepInitialLoading(
+            forceLatest: Boolean,
+            initialMessageId: Long?,
+            initialSearchPending: Boolean,
+            isJumpToMatchActive: Boolean
+        ): Boolean {
+            if (forceLatest) return false
+            if (isJumpToMatchActive) return true
+            return initialMessageId == null && initialSearchPending
+        }
+
+        internal fun resolveEffectiveHighlightId(
+            isSearchActive: Boolean,
+            activeSearchMatchMessageId: Long?,
+            highlightedMessageId: Long?
+        ): Long? = if (isSearchActive) activeSearchMatchMessageId else highlightedMessageId
 
         fun resolveSelectedSim(
             activeSims: List<SimInfo>,
