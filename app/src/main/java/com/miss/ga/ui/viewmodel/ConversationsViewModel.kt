@@ -868,6 +868,45 @@ class ConversationsViewModel(
         }
     }
 
+    fun markSelectedConversationsUnread(onComplete: (Int) -> Unit = {}) {
+        val targetIds = selectedThreadIds.toSet()
+        if (targetIds.isEmpty()) return
+
+        viewModelScope.launch {
+            val count = targetIds.size
+            val addressById = _uiState.value.threads
+                .filter { it.threadId in targetIds }
+                .associate { it.threadId to it.address }
+            val updatedThreads = _uiState.value.threads.map {
+                if (it.threadId in targetIds) {
+                    it.copy(isMarkedUnread = true)
+                } else {
+                    it
+                }
+            }
+            val hasChanges = updatedThreads != _uiState.value.threads
+            _uiState.value = _uiState.value.copy(
+                threads = updatedThreads,
+                filteredThreads = _uiState.value.filteredThreads.map {
+                    if (it.threadId in targetIds) {
+                        it.copy(isMarkedUnread = true)
+                    } else {
+                        it
+                    }
+                }
+            )
+            for (threadId in targetIds) {
+                repository.markThreadUnread(threadId, addressById[threadId].orEmpty())
+            }
+            if (hasChanges) {
+                repository.saveCachedThreads(updatedThreads)
+            }
+            clearSelection()
+            loadThreads(silent = true, force = true)
+            onComplete(count)
+        }
+    }
+
     fun markAllConversationsRead(onComplete: () -> Unit = {}) {
         viewModelScope.launch {
             val updatedThreads = _uiState.value.threads.map {

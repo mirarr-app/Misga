@@ -245,6 +245,15 @@ fun ConversationsScreen(
                         ).show()
                     }
                 },
+                onMarkSelectedUnread = {
+                    viewModel.markSelectedConversationsUnread { count ->
+                        Toast.makeText(
+                            context,
+                            "Marked $count conversation${if (count > 1) "s" else ""} as unread",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                },
                 onDeleteSelected = { showBatchDeleteDialog = true },
                 showTabs = state.showTabs,
                 onAddToTab = { showAddToTabDialog = true },
@@ -1031,6 +1040,7 @@ private fun ConversationsTopBar(
     onClearSelection: () -> Unit,
     onSelectAll: () -> Unit,
     onMarkSelectedRead: () -> Unit,
+    onMarkSelectedUnread: () -> Unit,
     onDeleteSelected: () -> Unit,
     showTabs: Boolean = true,
     onAddToTab: () -> Unit = {},
@@ -1050,7 +1060,9 @@ private fun ConversationsTopBar(
                     text = "$selectedCount selected",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.ExtraBold,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             },
             navigationIcon = {
@@ -1085,6 +1097,14 @@ private fun ConversationsTopBar(
                     Icon(
                         imageVector = Icons.Default.MarkChatRead,
                         contentDescription = "Mark as read",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                IconButton(onClick = onMarkSelectedUnread) {
+                    Icon(
+                        imageVector = Icons.Default.MarkChatUnread,
+                        contentDescription = "Mark as unread",
                         tint = MaterialTheme.colorScheme.primary
                     )
                 }
