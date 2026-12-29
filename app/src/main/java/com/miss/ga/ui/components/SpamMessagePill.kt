@@ -13,11 +13,16 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -67,6 +72,7 @@ import com.miss.ga.ui.util.contentAware
 import com.miss.ga.ui.util.rememberLinkClickHandler
 import com.miss.ga.ui.util.rememberLinkedText
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SpamMessagePill(
     message: SmsMessage,
@@ -111,15 +117,10 @@ fun SpamMessagePill(
                 .padding(horizontal = 14.dp, vertical = 12.dp)
         ) {
             // Header Row: Shield Badge + Tag + Reveal Button
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
+            val headerInfo: @Composable (Modifier) -> Unit = { infoModifier ->
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .weight(1f)
+                    modifier = infoModifier
                         .pointerInput(onLongClick, onToggleSelect, isSelectionMode) {
                             detectTapGestures(
                                 onTap = { if (isSelectionMode) onToggleSelect() },
@@ -169,8 +170,8 @@ fun SpamMessagePill(
                         }
                     }
                 }
-
-                // Action Pill Button
+            }
+            val revealButton: @Composable () -> Unit = {
                 FilledTonalButton(
                     onClick = {
                         val next = !isRevealed
@@ -182,7 +183,7 @@ fun SpamMessagePill(
                         containerColor = borderColor.copy(alpha = 0.3f),
                         contentColor = textColor
                     ),
-                    modifier = Modifier.height(34.dp)
+                    modifier = Modifier.heightIn(min = 34.dp)
                 ) {
                     Icon(
                         imageVector = if (isRevealed) Icons.Default.VisibilityOff else Icons.Default.Visibility,
@@ -193,8 +194,36 @@ fun SpamMessagePill(
                     Text(
                         text = if (isRevealed) "Hide" else "Reveal",
                         style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
                     )
+                }
+            }
+
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                if (maxWidth < 280.dp) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        headerInfo(Modifier.fillMaxWidth())
+                        Box(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentAlignment = Alignment.CenterEnd
+                        ) {
+                            revealButton()
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        headerInfo(Modifier.weight(1f))
+                        revealButton()
+                    }
                 }
             }
 
@@ -271,13 +300,13 @@ fun SpamMessagePill(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(
-                            modifier = Modifier.weight(1f),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
@@ -285,6 +314,8 @@ fun SpamMessagePill(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = textColor.copy(alpha = 0.7f),
                                 fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
                                 modifier = Modifier
                                     .pointerInput(onToggleDateFormat) {
                                         detectTapGestures(
@@ -298,7 +329,9 @@ fun SpamMessagePill(
                                 text = clockText,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = textColor.copy(alpha = 0.7f),
-                                fontWeight = FontWeight.Medium
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false
                             )
                             if (simSlotNumber != null) {
                                 Spacer(modifier = Modifier.width(6.dp))
@@ -306,9 +339,13 @@ fun SpamMessagePill(
                             }
                         }
 
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.End),
+                            itemVerticalAlignment = Alignment.CenterVertically
+                        ) {
                             TextButton(
-                                onClick = onMarkNotSpam
+                                onClick = onMarkNotSpam,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Outlined.CheckCircle,
@@ -321,12 +358,15 @@ fun SpamMessagePill(
                                     text = "Not Spam",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.primary
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
 
                             TextButton(
-                                onClick = onDelete
+                                onClick = onDelete,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.DeleteOutline,
@@ -339,7 +379,9 @@ fun SpamMessagePill(
                                     text = "Delete",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.error
+                                    color = MaterialTheme.colorScheme.error,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }

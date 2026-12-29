@@ -56,6 +56,7 @@ import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
@@ -67,6 +68,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
@@ -98,11 +101,14 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.miss.ga.ChatNav
@@ -200,7 +206,12 @@ fun ChatScreen(
     var showScheduleDialog by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showContactProfileDialog by remember { mutableStateOf(false) }
+    var showHeaderMenu by remember { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val configuration = LocalConfiguration.current
+    val density = LocalDensity.current
+    val isCompactHeader = configuration.screenWidthDp < 360 || density.fontScale > 1.3f
+    val showHeaderAvatar = configuration.screenWidthDp >= 340
 
     val textToolbar = LocalTextToolbar.current
     var selectedMessageForDialog by remember { mutableStateOf<SmsMessage?>(null) }
@@ -397,7 +408,9 @@ fun ChatScreen(
                         Text(
                             text = "${selectedMessageIds.size} selected",
                             style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     },
                     navigationIcon = {
@@ -508,24 +521,30 @@ fun ChatScreen(
                                 }
                                 .padding(horizontal = 4.dp, vertical = 4.dp)
                         ) {
-                            ConversationAvatar(
-                                address = state.address,
-                                contactName = state.contactName,
-                                photoUri = state.photoUri,
-                                size = 42.dp
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column {
+                            if (showHeaderAvatar) {
+                                ConversationAvatar(
+                                    address = state.address,
+                                    contactName = state.contactName,
+                                    photoUri = state.photoUri,
+                                    size = if (isCompactHeader) 36.dp else 42.dp
+                                )
+                                Spacer(modifier = Modifier.width(if (isCompactHeader) 8.dp else 12.dp))
+                            }
+                            Column(modifier = Modifier.weight(1f, fill = false)) {
                                 Text(
                                     text = senderDisplayName(state.contactName, state.address),
                                     style = MaterialTheme.typography.titleMedium.contentAware(),
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 if (state.contactName != null) {
                                     Text(
                                         text = state.address,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.outline
+                                        color = MaterialTheme.colorScheme.outline,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -537,27 +556,72 @@ fun ChatScreen(
                         }
                     },
                     actions = {
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            modifier = Modifier.padding(end = 6.dp)
-                        ) {
-                            IconButton(
-                                onClick = {
-                                    shouldAutoFocusSearch = true
-                                    viewModel.openSearch()
+                        if (isCompactHeader) {
+                            Box(modifier = Modifier.padding(end = 6.dp)) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh
+                                ) {
+                                    IconButton(onClick = { showHeaderMenu = true }) {
+                                        Icon(
+                                            imageVector = Icons.Default.MoreVert,
+                                            contentDescription = "More options",
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
                                 }
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Search,
-                                    contentDescription = stringResource(R.string.search_in_chat),
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
+                                DropdownMenu(
+                                    expanded = showHeaderMenu,
+                                    onDismissRequest = { showHeaderMenu = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.search_in_chat)) },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.Search,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        },
+                                        onClick = {
+                                            showHeaderMenu = false
+                                            shouldAutoFocusSearch = true
+                                            viewModel.openSearch()
+                                        }
+                                    )
+                                    if (ContactUtils.isCallable(state.address)) {
+                                        DropdownMenuItem(
+                                            text = { Text("Call Contact") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Default.Call,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                            },
+                                            onClick = {
+                                                showHeaderMenu = false
+                                                ContactUtils.openDialer(context, state.address)
+                                            }
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text("Notification Settings") },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.Tune,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        },
+                                        onClick = {
+                                            showHeaderMenu = false
+                                            showSettingsSheet = true
+                                        }
+                                    )
+                                }
                             }
-                        }
-
-                        // Call Button (visible only if sender address is a callable phone number)
-                        if (ContactUtils.isCallable(state.address)) {
+                        } else {
                             Surface(
                                 shape = CircleShape,
                                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -565,29 +629,51 @@ fun ChatScreen(
                             ) {
                                 IconButton(
                                     onClick = {
-                                        ContactUtils.openDialer(context, state.address)
+                                        shouldAutoFocusSearch = true
+                                        viewModel.openSearch()
                                     }
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Call,
-                                        contentDescription = "Call Contact",
+                                        imageVector = Icons.Default.Search,
+                                        contentDescription = stringResource(R.string.search_in_chat),
                                         tint = MaterialTheme.colorScheme.primary
                                     )
                                 }
                             }
-                        }
 
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            modifier = Modifier.padding(end = 8.dp)
-                        ) {
-                            IconButton(onClick = { showSettingsSheet = true }) {
-                                Icon(
-                                    imageVector = Icons.Default.Tune,
-                                    contentDescription = "Participant Notification Settings",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
+                            // Call Button (visible only if sender address is a callable phone number)
+                            if (ContactUtils.isCallable(state.address)) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    modifier = Modifier.padding(end = 6.dp)
+                                ) {
+                                    IconButton(
+                                        onClick = {
+                                            ContactUtils.openDialer(context, state.address)
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Call,
+                                            contentDescription = "Call Contact",
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                            }
+
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier.padding(end = 8.dp)
+                            ) {
+                                IconButton(onClick = { showSettingsSheet = true }) {
+                                    Icon(
+                                        imageVector = Icons.Default.Tune,
+                                        contentDescription = "Participant Notification Settings",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
                             }
                         }
                     },

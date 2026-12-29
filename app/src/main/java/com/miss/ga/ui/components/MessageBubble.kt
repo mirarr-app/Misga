@@ -4,6 +4,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -166,6 +168,7 @@ fun MessageBubble(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BubbleContent(
     message: SmsMessage,
@@ -242,17 +245,17 @@ private fun BubbleContent(
             )
         }
         Spacer(modifier = Modifier.height(4.dp))
-        Row(
+        FlowRow(
             modifier = Modifier.align(Alignment.End),
-            horizontalArrangement = Arrangement.End,
-            verticalAlignment = Alignment.CenterVertically
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            itemVerticalAlignment = Alignment.CenterVertically
         ) {
             if (simSlotNumber != null) {
                 SimBadge(
                     slotNumber = simSlotNumber,
                     isSent = isSent
                 )
-                Spacer(modifier = Modifier.width(5.dp))
             }
             Text(
                 text = dateText,
@@ -260,6 +263,8 @@ private fun BubbleContent(
                 color = contentColor.copy(alpha = 0.65f),
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
                 modifier = Modifier
                     .pointerInput(onToggleDateFormat) {
                         detectTapGestures(
@@ -268,16 +273,16 @@ private fun BubbleContent(
                     }
                     .padding(horizontal = 2.dp)
             )
-            Spacer(modifier = Modifier.width(4.dp))
             Text(
                 text = timeText,
                 style = MaterialTheme.typography.labelSmall,
                 color = contentColor.copy(alpha = 0.65f),
                 fontSize = 11.sp,
-                fontWeight = FontWeight.Medium
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false
             )
             if (isSent) {
-                Spacer(modifier = Modifier.width(4.dp))
                 val (icon, desc, tint) = when {
                     message.isFailed -> Triple(
                         Icons.Default.ErrorOutline,
